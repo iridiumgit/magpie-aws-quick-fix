@@ -204,3 +204,21 @@ export function withDirectHint(body, protocol = "anthropic", hint = "Answer dire
   else next.system = text;
   return next;
 }
+
+/** 检测思考文本里的退化重复：短句/整行重复 >=3 次，或 8 词长短语重复 >=8 次。 */
+export function detectReasoningLoop(text) {
+  const s = String(text || "");
+  if (s.length < 200) return null;
+  const tail = s.length > 24000 ? s.slice(-24000) : s;
+  const seen = new Map();
+  for (const raw of tail.split(/[.!?。！？\n]+/)) {
+    const t = raw.replace(/\s+/g, " ").trim();
+    if (t.length < 22) continue;
+    const n = (seen.get(t) || 0) + 1;
+    seen.set(t, n);
+    if (n >= 3) return { kind: "sentence", phrase: t.slice(0, 140), count: n };
+  }
+  const run = /([\s\S]{6,120}?)\1{5,}/.exec(tail.slice(-3000));
+  if (run) return { kind: "run", phrase: run[1].slice(0, 140), count: 6 };
+  return null;
+}

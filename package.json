@@ -1,6 +1,6 @@
 {
   "name": "magpie-aws-quick-fix",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Magpie 供应商插件：接入任意 Anthropic/OpenAI 兼容的第三方中转，自动修复「模型有工具却拒绝调用工具」",
   "type": "module",
   "main": "./index.mjs",

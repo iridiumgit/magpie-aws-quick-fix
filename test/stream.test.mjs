@@ -62,3 +62,31 @@ test("high effort is untouched and directHint can be disabled", async () => {
   await (await w2("x", { body: JSON.stringify({ ...body, output_config: { effort: "high" } }) })).text();
   assert.equal(bodies[1].system, "orig");
 });
+
+
+test("repeating thinking stream is aborted and retried at high", async () => {
+  let filler = "";
+  for (let i = 0; i < 70; i++) filler += `Sentence number ${i} walks through a different detail of the drawing plan. `;
+  const line = "Still working out the bicycle frame geometry and the wheel spacing.";
+  const loopText = filler + line + " " + line + " " + line;
+  const loopEvents = [
+    { type: "message_start", message: { id: "m3" } },
+    { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: loopText } },
+    { type: "message_stop" },
+  ];
+  const bodies = [];
+  const fetchImpl = async (_i, init) => {
+    bodies.push(JSON.parse(init.body));
+    return streamRes(bodies.length === 1 ? loopEvents : goodText);
+  };
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000 });
+  const body = { stream: true, output_config: { effort: "xhigh" }, system: "orig", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
+  const res = await wrapped("x", { body: JSON.stringify(body) });
+  const out = await res.text();
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].output_config.effort, "xhigh");
+  assert.equal(bodies[1].output_config.effort, "high");
+  assert.equal(bodies[1].tool_choice, undefined);
+  assert.match(out, /直接回答/);
+});

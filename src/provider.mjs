@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS } from "./fix.mjs";
+import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop } from "./fix.mjs";
 
 export const PROVIDER_ID = "aws-quick-fix";
 export const PROVIDER_NAME = "AWS Quick Fix";
@@ -76,6 +76,8 @@ function streamDecision(protocol, j, st) {
     if (j.error) return null;
     for (const ch of (Array.isArray(j.choices) ? j.choices : [])) {
       const d = ch && ch.delta ? ch.delta : {};
+      if (typeof d.reasoning_content === "string" && d.reasoning_content) st.thinking = (st.thinking || "") + d.reasoning_content;
+      else if (typeof d.reasoning === "string" && d.reasoning) st.thinking = (st.thinking || "") + d.reasoning;
       if (Array.isArray(d.tool_calls) && d.tool_calls.length) return "pass";
       if (typeof d.content === "string" && d.content) {
         st.text += d.content;
@@ -100,10 +102,14 @@ function streamDecision(protocol, j, st) {
       if (st.text.trim().length >= 16) return "pass";
     }
   }
-  if (j.type === "content_block_delta" && j.delta && j.delta.type === "text_delta" && typeof j.delta.text === "string") {
-    st.text += j.delta.text;
-    if (REFUSAL_RE.test(st.text)) return "retry";
-    if (st.text.trim().length >= 16) return "pass";
+  if (j.type === "content_block_delta" && j.delta) {
+    if (j.delta.type === "thinking_delta" && typeof j.delta.thinking === "string") {
+      st.thinking = (st.thinking || "") + j.delta.thinking;
+    } else if (j.delta.type === "text_delta" && typeof j.delta.text === "string") {
+      st.text += j.delta.text;
+      if (REFUSAL_RE.test(st.text)) return "retry";
+      if (st.text.trim().length >= 16) return "pass";
+    }
   }
   if (j.type === "message_delta" && j.delta && typeof j.delta.stop_reason === "string") {
     st.stopReason = j.delta.stop_reason;
@@ -129,7 +135,8 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   const emptyEffortTo = typeof options.emptyEffortTo === "string" && options.emptyEffortTo.trim() ? options.emptyEffortTo.trim() : "high";
   const directHint = options.directHint !== false;
   const directHintText = String(options.directHintText || "Answer directly without deliberating.");
-  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0 };
+  const repeatDetect = options.repeatDetect !== false;
+  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0, loopStops: 0 };
   const debugLog = typeof options.debugLog === "string" ? options.debugLog : "";
   const dbg = (o) => { if (debugLog) { try { appendFileSync(debugLog, JSON.stringify({ t: Date.now(), ...o }) + "\n"); } catch {} } };
 
@@ -141,11 +148,11 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   };
 
   // 读一个流式响应：在 holdMs 内等决定；决定 pass 则把已缓存的字节和后续流原样接上。
-  async function holdStream(res) {
+  async function holdStream(res, repeatCheck = false) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const held = [];
-    const st = { text: "", hasToolUse: false, stopReason: null };
+    const st = { text: "", hasToolUse: false, stopReason: null, thinking: "", loopChecked: 0, loop: null };
     let lineBuf = "";
     let ended = false;
     const started = Date.now();
@@ -154,7 +161,14 @@ export function createToolFixFetch(options = {}, log = () => {}) {
       const raw = line.slice(5).trim();
       if (!raw || raw === "[DONE]") return null;
       let j; try { j = JSON.parse(raw); } catch { return null; }
-      return streamDecision(protocol, j, st);
+      const d = streamDecision(protocol, j, st);
+      if (d) return d;
+      if (repeatCheck && st.thinking.length >= 4000 && st.thinking.length - st.loopChecked >= 800) {
+        st.loopChecked = st.thinking.length;
+        const hit = detectReasoningLoop(st.thinking);
+        if (hit) { st.loop = hit; return "repeat"; }
+      }
+      return null;
     };
     let decision = null;
     let pending = null;
@@ -220,16 +234,19 @@ export function createToolFixFetch(options = {}, log = () => {}) {
       let res = firstRes, curBody = body, curTools = tools;
       let attempt = 0, downgradeLeft = emptyDowngrade ? 1 : 0;
       while (true) {
-        const part = await holdStream(res);
+        const deepNow = isDeepEffort(curBody);
+        const part = await holdStream(res, repeatDetect && deepNow);
         const info = { text: part.st.text, hasToolUse: part.st.hasToolUse, stopReason: part.st.stopReason, error: null };
         const emptyReply = !info.hasToolUse && !String(info.text || "").trim();
         const curEffort = getEffort(curBody);
-        if (part.decision === "retry" && emptyReply && isDeepEffort(curBody) && downgradeLeft > 0) {
+        const loopHit = part.decision === "repeat";
+        if ((loopHit || (part.decision === "retry" && emptyReply)) && deepNow && downgradeLeft > 0) {
           try { part.reader.cancel().catch(() => {}); } catch {}
           downgradeLeft--;
+          if (loopHit) stats.loopStops++;
           const nextBody = withEffort(curBody, emptyEffortTo);
           stats.downgraded++;
-          dbg({ phase: "downgrade", protocol, model: curBody.model, from: curEffort, to: emptyEffortTo, stop: info.stopReason, hasToolUse: info.hasToolUse, text: "", tools: curTools.map((t) => t && t.name) });
+          dbg({ phase: loopHit ? "repeat-downgrade" : "downgrade", protocol, model: curBody.model, from: curEffort, to: emptyEffortTo, stop: info.stopReason, hasToolUse: info.hasToolUse, loop: part.st.loop || null, text: "", tools: curTools.map((t) => t && t.name) });
           try {
             const dres = await baseFetch(input, { ...init, body: JSON.stringify(nextBody) });
             if (!dres.body || !dres.ok) { log("downgrade http " + dres.status); return rebuild(firstRes, ""); }
