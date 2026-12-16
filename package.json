@@ -1,0 +1,27 @@
+{
+  "name": "magpie-aws-quick-fix",
+  "version": "0.2.0",
+  "description": "Magpie 供应商插件：接入任意 Anthropic/OpenAI 兼容的第三方中转，自动修复「模型有工具却拒绝调用工具」",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "src/",
+    "README.md"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "name": "AWS Quick Fix",
+    "maxConcurrency": 2,
+    "summary": {
+      "zh": "把任意 Anthropic/OpenAI 兼容的第三方中转接进 Magpie，并在网关侧修「模型宣称自己没有工具、拒绝调用工具」：带工具却只回文字的拒绝回答会被识别，并用 tool_choice 指定工具自动重发一次；普通回答原样透传。支持填 API Key、自定义 Base URL、模型列表与协议。",
+      "en": "Connect any Anthropic/OpenAI-compatible relay to Magpie and repair 'model claims it has no tools, refuses tool calls': a tool-bearing turn answered with text only is detected and re-sent once with a forced tool_choice. Supports custom API key, base URL, model list and protocol."
+    }
+  }
+}
