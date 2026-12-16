@@ -5,7 +5,7 @@ export const REFUSAL_RE =
 export const DEFAULT_PREFER = ["tool_list", "tool_find", "tool_search", "run_code", "run-code", "str_replace_editor", "bash", "shell", "exec", "read", "write", "edit", "grep", "glob", "search"];
 
 export const DEFAULT_MODELS = [
-  { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 1000000, output: 32768, reasoning: true },
+  { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 1000000, output: 128000, reasoning: true },
   { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1000000, output: 32768, reasoning: true },
 ];
 

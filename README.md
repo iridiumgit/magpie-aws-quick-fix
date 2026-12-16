@@ -29,7 +29,7 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `baseURL`：默认 `https://llmhub.uk`；登录里填的地址优先
 - `apiKey`：key（登录后以 Magpie 保存的为准，作为兜底）
 - `protocol`：`anthropic`（默认）/ `openai`
-- `models`：字符串数组或 `{id,name,context,output,reasoning}` 数组；默认 Claude Opus/Sonnet 5.5
+- `models`：字符串数组或 `{id,name,context,output,reasoning}` 数组；默认 Claude Opus 5.5（output 128000）与 Claude Sonnet 5.5（output 32768）
 - `mode`：`auto`（默认）/ `off`
 - `preferTools`：优先强制的工具名列表，默认 `["tool_list","tool_find","tool_search","run_code","run-code","str_replace_editor","bash","shell","exec","read","write","edit","grep","glob","search"]`（前三项是发现类工具：`tool_list` 打开按需分组、`tool_find` 读 MCP 按需组 schema、`tool_search` 查找已安装但未声明的工具；请求里不存在时自动跳过）
 - `maxRetries`（默认 1）、`forceOnEmpty`（默认 true）、`nudge`（默认 true）、`nudgeText`、`debugLog`（路径）
