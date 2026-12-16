@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish } from "./fix.mjs";
+import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS } from "./fix.mjs";
 
 export const PROVIDER_ID = "aws-quick-fix";
 export const PROVIDER_NAME = "AWS Quick Fix";
@@ -125,7 +125,11 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   const mode = options.mode === "off" ? "off" : "auto";
   const protocol = options.protocol === "openai" ? "openai" : "anthropic";
   const holdMs = Number.isFinite(options.holdMs) ? Number(options.holdMs) : 15000;
-  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0 };
+  const emptyDowngrade = options.emptyDowngrade !== false;
+  const emptyEffortTo = typeof options.emptyEffortTo === "string" && options.emptyEffortTo.trim() ? options.emptyEffortTo.trim() : "high";
+  const directHint = options.directHint !== false;
+  const directHintText = String(options.directHintText || "Answer directly without deliberating.");
+  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0 };
   const debugLog = typeof options.debugLog === "string" ? options.debugLog : "";
   const dbg = (o) => { if (debugLog) { try { appendFileSync(debugLog, JSON.stringify({ t: Date.now(), ...o }) + "\n"); } catch {} } };
 
@@ -143,6 +147,7 @@ export function createToolFixFetch(options = {}, log = () => {}) {
     const held = [];
     const st = { text: "", hasToolUse: false, stopReason: null };
     let lineBuf = "";
+    let ended = false;
     const started = Date.now();
     const pushLine = (line) => {
       if (!line.startsWith("data:")) return null;
@@ -157,11 +162,12 @@ export function createToolFixFetch(options = {}, log = () => {}) {
       const remain = holdMs - (Date.now() - started);
       if (remain <= 0) { decision = "pass"; break; }
       const readP = reader.read();
-      const tick = new Promise((res) => setTimeout(() => res({ __timeout: true }), remain));
+      const tick = new Promise((res2) => setTimeout(() => res2({ __timeout: true }), remain));
       const chunk = await Promise.race([readP, tick]);
       if (chunk && chunk.__timeout) { pending = readP; decision = "pass"; break; }
       const { done, value } = chunk;
       if (done) {
+        ended = true;
         const tail = decoder.decode();
         if (tail) lineBuf += tail;
         for (const line of lineBuf.split(/\r?\n/)) { const d = pushLine(line); if (d) { decision = d; break; } }
@@ -180,7 +186,7 @@ export function createToolFixFetch(options = {}, log = () => {}) {
         if (d) { decision = d; break; }
       }
     }
-    return { decision, held, reader, st, pending };
+    return { decision, held, reader, st, pending, ended };
   }
 
   function passResponse(res, part) {
@@ -191,34 +197,62 @@ export function createToolFixFetch(options = {}, log = () => {}) {
     return new Response(stream, { status: res.status, statusText: res.statusText, headers });
   }
 
+  const cloneJson = (o) => JSON.parse(JSON.stringify(o));
+  const isDeepEffort = (b) => DEEP_EFFORTS.has(String(getEffort(b) || "").toLowerCase());
+
   return async function toolfixFetch(input, init = {}) {
     if (mode === "off" || typeof init.body !== "string" || !init.body) return baseFetch(input, init);
     let body;
     try { body = JSON.parse(init.body); } catch { return baseFetch(input, init); }
     const tools = Array.isArray(body.tools) ? body.tools : [];
-    if (!tools.length) return baseFetch(input, init); // 没工具的普通聊天：完全不碰，流式照旧
+    if (!tools.length) return baseFetch(input, init);
 
     stats.requests++;
     const isStream = Boolean(body.stream);
-    const firstRes = await baseFetch(input, init);
+    let firstInit = init;
+    if (directHint && isDeepEffort(body)) {
+      body = withDirectHint(body, protocol, directHintText);
+      firstInit = { ...init, body: JSON.stringify(body) };
+    }
+    let firstRes = await baseFetch(input, firstInit);
+
     if (isStream && firstRes.body && firstRes.ok) {
       let res = firstRes, curBody = body, curTools = tools;
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let attempt = 0, downgradeLeft = emptyDowngrade ? 1 : 0;
+      while (true) {
         const part = await holdStream(res);
         const info = { text: part.st.text, hasToolUse: part.st.hasToolUse, stopReason: part.st.stopReason, error: null };
+        const emptyReply = !info.hasToolUse && !String(info.text || "").trim();
+        const curEffort = getEffort(curBody);
+        if (part.decision === "retry" && emptyReply && isDeepEffort(curBody) && downgradeLeft > 0) {
+          try { part.reader.cancel().catch(() => {}); } catch {}
+          downgradeLeft--;
+          const nextBody = withEffort(curBody, emptyEffortTo);
+          stats.downgraded++;
+          dbg({ phase: "downgrade", protocol, model: curBody.model, from: curEffort, to: emptyEffortTo, stop: info.stopReason, hasToolUse: info.hasToolUse, text: "", tools: curTools.map((t) => t && t.name) });
+          try {
+            const dres = await baseFetch(input, { ...init, body: JSON.stringify(nextBody) });
+            if (!dres.body || !dres.ok) { log("downgrade http " + dres.status); return rebuild(firstRes, ""); }
+            res = dres; curBody = nextBody;
+            continue;
+          } catch (e) {
+            log("downgrade failed: " + String(e && e.message || e));
+            return rebuild(firstRes, "");
+          }
+        }
         const forceFlag = part.decision === "retry" && shouldForce(info, { tools: curTools }, options);
-        dbg({ phase: attempt ? "retry" : "first", protocol, model: curBody.model, stream: isStream, stop: info.stopReason, hasToolUse: info.hasToolUse, decision: part.decision, force: forceFlag, text: String(info.text || "").slice(0, 200), tools: curTools.map((t) => t.name) });
+        dbg({ phase: attempt ? "retry" : "first", protocol, model: curBody.model, stream: isStream, stop: info.stopReason, hasToolUse: info.hasToolUse, decision: part.decision, force: forceFlag, effort: curEffort, text: String(info.text || "").slice(0, 200), tools: curTools.map((t) => t && t.name) });
         if (!forceFlag) {
           stats.passthrough++;
           return passResponse(res, part);
         }
         const tool = pickTool(curTools, prefer);
         if (!tool) { stats.passthrough++; return passResponse(res, part); }
-        if (attempt === maxRetries) { stats.passthrough++; return passResponse(res, part); }
-        // 拒绝：丢弃上游、发强制请求
+        if (attempt >= maxRetries) { stats.passthrough++; return passResponse(res, part); }
         try { part.reader.cancel().catch(() => {}); } catch {}
         stats.forced++;
-        const retryBody = buildRetryBody(body, tool, { ...options, protocol });
+        attempt++;
+        const retryBody = buildRetryBody(curBody, tool, { ...options, protocol });
         try {
           const retryRes = await baseFetch(input, { ...init, body: JSON.stringify(retryBody) });
           if (!retryRes.body || !retryRes.ok) {
@@ -231,13 +265,24 @@ export function createToolFixFetch(options = {}, log = () => {}) {
           return rebuild(firstRes, "");
         }
       }
-      return rebuild(firstRes, "");
     }
 
-    const firstText = await firstRes.text();
+    let firstText = await firstRes.text();
     let info = inspectReply(firstText, isStream, protocol);
+    if (!isStream && firstRes.ok && emptyDowngrade && isDeepEffort(body) && !info.hasToolUse && !String(info.text || "").trim()) {
+      const nextBody = withEffort(body, emptyEffortTo);
+      try {
+        const dres = await baseFetch(input, { ...init, body: JSON.stringify(nextBody) });
+        const dtext = await dres.text();
+        if (dres.ok) {
+          stats.downgraded++;
+          dbg({ phase: "downgrade", protocol, model: body.model, from: getEffort(body), to: emptyEffortTo, stop: inspectReply(dtext, false, protocol).stopReason });
+          firstRes = dres; firstText = dtext; info = inspectReply(firstText, false, protocol); body = nextBody;
+        }
+      } catch (e) { log("downgrade failed: " + String(e && e.message || e)); }
+    }
     const forceFlag = shouldForce(info, body, options);
-    dbg({ phase: "first", protocol, model: body.model, stream: isStream, stop: info.stopReason, hasToolUse: info.hasToolUse, text: String(info.text || "").slice(0, 200), tools: tools.map((t) => t.name), force: forceFlag });
+    dbg({ phase: "first", protocol, model: body.model, stream: isStream, stop: info.stopReason, hasToolUse: info.hasToolUse, effort: getEffort(body), text: String(info.text || "").slice(0, 200), tools: tools.map((t) => t && t.name), force: forceFlag });
     if (!forceFlag) {
       stats.passthrough++;
       return rebuild(firstRes, firstText);

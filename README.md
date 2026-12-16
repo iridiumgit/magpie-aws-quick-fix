@@ -32,6 +32,8 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `models`：字符串数组或 `{id,name,context,output,reasoning}` 数组；默认 Claude Opus 5.5（output 128000）与 Claude Sonnet 5.5（output 32768）
 - `mode`：`auto`（默认）/ `off`
 - `preferTools`：优先强制的工具名列表，默认 `["tool_list","tool_find","tool_search","run_code","run-code","str_replace_editor","bash","shell","exec","read","write","edit","grep","glob","search"]`（前三项是发现类工具：`tool_list` 打开按需分组、`tool_find` 读 MCP 按需组 schema、`tool_search` 查找已安装但未声明的工具；请求里不存在时自动跳过）
+- `directHint`（默认 true）：当请求的推理档位是 `xhigh`/`max` 时，在 system 末尾追加 `directHintText`（默认 `Answer directly without deliberating.`），减少思考（Anthropic 官方提示，效果有限）
+- `emptyDowngrade`（默认 true）：流结束但没有任何可见文本/tool_use（空轮）且档位是 `xhigh`/`max` 时，自动把档位降到 `emptyEffortTo`（默认 `high`）重发一次，不强制工具
 - `maxRetries`（默认 1）、`forceOnEmpty`（默认 true）、`nudge`（默认 true）、`nudgeText`、`debugLog`（路径）
 
 ## 测试

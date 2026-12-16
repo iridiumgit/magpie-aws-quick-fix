@@ -1,0 +1,64 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createToolFixFetch } from "../src/provider.mjs";
+import { getEffort, withEffort, withDirectHint } from "../src/fix.mjs";
+
+const sse = (events) => events.map((e) => "event: " + e.type + "\ndata: " + JSON.stringify(e) + "\n\n").join("");
+const streamRes = (events) => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse(events))); c.close(); } }), { status: 200, headers: { "content-type": "text/event-stream" } });
+const emptyAtMax = [
+  { type: "message_start", message: { id: "m1" } },
+  { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "thinking..." } },
+  { type: "message_stop" },
+];
+const goodText = [
+  { type: "message_start", message: { id: "m2" } },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "直接回答：已完成。" } },
+  { type: "message_delta", delta: { stop_reason: "end_turn" } },
+  { type: "message_stop" },
+];
+
+test("effort and direct-hint helpers", () => {
+  const b = { output_config: { effort: "max" }, system: "base", messages: [{ role: "user", content: "hi" }] };
+  assert.equal(getEffort(b), "max");
+  const d = withEffort(b, "high");
+  assert.equal(getEffort(d), "high");
+  assert.equal(getEffort(b), "max");
+  const h = withDirectHint(b, "anthropic", "Answer directly without deliberating.");
+  assert.match(h.system, /Answer directly without deliberating\.$/);
+  assert.equal(withDirectHint(h, "anthropic", "Answer directly without deliberating.").system, h.system);
+  const o = withDirectHint({ messages: [{ role: "system", content: "s" }, { role: "user", content: "u" }] }, "openai", "Hint");
+  assert.equal(o.messages[0].content, "s\n\nHint");
+});
+
+test("empty turn at max effort downgrades to high with hint, no forced tool", async () => {
+  const bodies = [];
+  const fetchImpl = async (_input, init) => {
+    bodies.push(JSON.parse(init.body));
+    return streamRes(bodies.length === 1 ? emptyAtMax : goodText);
+  };
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000 });
+  const body = { model: "claude-opus-5-5", stream: true, max_tokens: 128000, output_config: { effort: "max" }, system: "sys", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
+  const res = await wrapped("https://example.invalid/v1/messages", { body: JSON.stringify(body) });
+  assert.equal(res.status, 200);
+  const out = await res.text();
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].output_config.effort, "max");
+  assert.match(bodies[0].system, /Answer directly without deliberating/);
+  assert.equal(bodies[1].output_config.effort, "high");
+  assert.equal(bodies[1].tool_choice, undefined);
+  assert.match(out, /直接回答/);
+});
+
+test("high effort is untouched and directHint can be disabled", async () => {
+  const bodies = [];
+  const fetchImpl = async (_i, init) => { bodies.push(JSON.parse(init.body)); return streamRes(goodText); };
+  const body = { stream: true, output_config: { effort: "max" }, system: "orig", tools: [{ name: "bash" }], messages: [] };
+  const w1 = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, directHint: false });
+  await (await w1("x", { body: JSON.stringify(body) })).text();
+  assert.equal(bodies[0].system, "orig");
+  const w2 = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000 });
+  await (await w2("x", { body: JSON.stringify({ ...body, output_config: { effort: "high" } }) })).text();
+  assert.equal(bodies[1].system, "orig");
+});

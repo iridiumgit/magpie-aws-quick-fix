@@ -158,3 +158,49 @@ export function normalizeModels(raw) {
   }
   return out.length ? out : DEFAULT_MODELS;
 }
+
+/** 深层推理档位：只在这两档启用「空轮降档」与「直接作答」system 提示。 */
+export const DEEP_EFFORTS = new Set(["xhigh", "max"]);
+
+/** 读取请求体里的推理档位（Anthropic output_config.effort / 通用 effort / reasoning_effort）。 */
+export function getEffort(body) {
+  if (!body || typeof body !== "object") return null;
+  const oc = body.output_config && typeof body.output_config === "object" ? body.output_config.effort : null;
+  const cand = oc || body.effort || (body.thinking && typeof body.thinking === "object" ? body.thinking.effort : null) || body.reasoning_effort || null;
+  return typeof cand === "string" && cand.trim() ? cand.trim() : null;
+}
+
+/** 复制请求体并把推理档位改成 effort（保留其余字段）。 */
+export function withEffort(body, effort) {
+  const next = JSON.parse(JSON.stringify(body));
+  let touched = false;
+  if (next.output_config && typeof next.output_config === "object") { next.output_config.effort = effort; touched = true; }
+  if (typeof next.effort === "string") { next.effort = effort; touched = true; }
+  if (next.thinking && typeof next.thinking === "object" && "effort" in next.thinking) { next.thinking.effort = effort; touched = true; }
+  if (typeof next.reasoning_effort === "string") { next.reasoning_effort = effort; touched = true; }
+  if (!touched) next.output_config = { ...(next.output_config && typeof next.output_config === "object" ? next.output_config : {}), effort };
+  return next;
+}
+
+/** 复制请求体并在 system（或首条 system 消息）末尾追加「直接作答」提示；已存在则不重复。 */
+export function withDirectHint(body, protocol = "anthropic", hint = "Answer directly without deliberating.") {
+  const next = JSON.parse(JSON.stringify(body));
+  const text = String(hint || "").trim();
+  if (!text) return next;
+  if (protocol === "openai") {
+    const messages = Array.isArray(next.messages) ? next.messages : [];
+    const sys = messages.find((m) => m && m.role === "system");
+    if (sys) {
+      if (typeof sys.content === "string") { if (!sys.content.includes(text)) sys.content = sys.content ? sys.content + "\n\n" + text : text; }
+      else if (Array.isArray(sys.content)) { if (!sys.content.some((b) => b && typeof b.text === "string" && b.text.includes(text))) sys.content.push({ type: "text", text }); }
+      else sys.content = text;
+    } else messages.unshift({ role: "system", content: text });
+    next.messages = messages;
+    return next;
+  }
+  const sys = next.system;
+  if (typeof sys === "string") { if (!sys.includes(text)) next.system = sys ? sys + "\n\n" + text : text; }
+  else if (Array.isArray(sys)) { if (!sys.some((b) => b && typeof b.text === "string" && b.text.includes(text))) sys.push({ type: "text", text }); }
+  else next.system = text;
+  return next;
+}
