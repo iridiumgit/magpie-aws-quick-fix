@@ -31,7 +31,7 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `protocol`：`anthropic`（默认）/ `openai`
 - `models`：字符串数组或 `{id,name,context,output,reasoning}` 数组；默认 Claude Opus/Sonnet 5.5
 - `mode`：`auto`（默认）/ `off`
-- `preferTools`：优先强制的工具名列表，默认 `["run_code","run-code","bash","shell","exec","read","write","edit","grep","glob","search"]`
+- `preferTools`：优先强制的工具名列表，默认 `["tool_list","tool_find","run_code","run-code","bash","shell","exec","read","write","edit","grep","glob","search"]`（前两个是 dsh-tool-manager 的按需加载工具：`tool_list` 打开分组、`tool_find` 读 MCP 按需组的 schema；请求里不存在时自动跳过）
 - `maxRetries`（默认 1）、`forceOnEmpty`（默认 true）、`nudge`（默认 true）、`nudgeText`、`debugLog`（路径）
 
 ## 测试

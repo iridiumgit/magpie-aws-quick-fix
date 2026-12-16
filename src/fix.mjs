@@ -2,7 +2,7 @@
 export const REFUSAL_RE =
   /(无法|没法|不能|不可|访问不到|读不到|取不到|用不了|没有权限|没权限|无权|拒绝|不支持|做不到|不在能力范围|我是\s*AWS|AWS Quick|云端运行|没有工具|不能调用工具|不调用.{0,4}工具|工具不可用|cannot|can't|unable to|won't|no access|don't have access|not able to (?:call|use)|no tools?|not on your (?:machine|computer)|can't (?:access|read|reach))/i;
 
-export const DEFAULT_PREFER = ["run_code", "run-code", "bash", "shell", "exec", "read", "write", "edit", "grep", "glob", "search"];
+export const DEFAULT_PREFER = ["tool_list", "tool_find", "run_code", "run-code", "bash", "shell", "exec", "read", "write", "edit", "grep", "glob", "search"];
 
 export const DEFAULT_MODELS = [
   { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 1000000, output: 32768, reasoning: true },
