@@ -2,6 +2,16 @@
 export const REFUSAL_RE =
   /(无法|没法|不能|不可|访问不到|读不到|取不到|用不了|没有权限|没权限|无权|拒绝|不支持|做不到|不在能力范围|我是\s*AWS|AWS Quick|云端运行|没有工具|不能调用工具|不调用.{0,4}工具|工具不可用|cannot|can't|unable to|won't|no access|don't have access|not able to (?:call|use)|no tools?|not on your (?:machine|computer)|can't (?:access|read|reach))/i;
 
+// 上游 Gateway / 注入的系统提示词常让模型以为自己没有本地执行通道；这些说法
+// 不在上面的通用拒绝词里，单独补一层，命中后同样走 tool_choice 强制重发。
+export const LOCAL_REFUSAL_RE =
+  /(本地命令通道|执行本地命令的客户端|本地命令执行通道|本地执行通道|没有(?:可用的?)?(?:本地|本机)(?:命令|执行|工具|通道|环境|文件|权限|访问|能力)|没有(?:可用的?)?(?:工具|命令通道|执行通道|通道|权限|能力)|我(?:这边|这里)?没有(?:可用|办法|能力|权限|工具|命令|通道|执行|访问)|请在?.{0,20}(?:客户端|终端|本地).{0,12}(?:运行|执行)|(?:供|由|交给?)你(?:或[^，。；;]{0,12})?(?:落地|执行|运行)|把(?:执行)?输出(?:发|贴|传)给我|(?:please|need you to) (?:run|execute).{0,40}(?:locally|yourself|in your terminal|on your machine)|no local (?:shell|command|tool)|don't have (?:a )?(?:local )?(?:shell|command|tool)|cannot (?:run|execute) (?:local )?commands?)/i;
+
+export function isRefusal(text) {
+  const s = String(text || "");
+  return REFUSAL_RE.test(s) || LOCAL_REFUSAL_RE.test(s);
+}
+
 export const DEFAULT_PREFER = ["tool_list", "tool_find", "tool_search", "run_code", "run-code", "str_replace_editor", "bash", "shell", "exec", "read", "write", "edit", "grep", "glob", "search"];
 
 export const DEFAULT_MODELS = [
@@ -113,7 +123,7 @@ export function shouldForce(info, body, options = {}) {
   if (info.stopReason === "refusal") return true;
   if (info.stopReason && !["end_turn", "stop_sequence", "max_tokens"].includes(info.stopReason)) return false;
   const text = String(info.text || "").trim();
-  if (text && REFUSAL_RE.test(text)) return true;
+  if (text && isRefusal(text)) return true;
   if (!text && options.forceOnEmpty !== false) return true;
   return false;
 }

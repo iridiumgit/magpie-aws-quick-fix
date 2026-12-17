@@ -107,3 +107,37 @@ test("image-heavy requests are trimmed to the upstream limit before sending", as
   assert.equal(imgs[0].source.data, "img2");
   assert.equal(content[0].type, "text");
 });
+
+
+test("streaming local-tool refusal triggers forced tool retry", async () => {
+  const sample = "要真正落地,请在能执行本地命令的客户端里运行上面的命令。我这边没有可用的本地命令通道,所以我没有改动 p2.md。";
+  const refusalEvents = [
+    { type: "message_start", message: { id: "m4" } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: sample } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" } },
+    { type: "message_stop" },
+  ];
+  const toolEvents = [
+    { type: "message_start", message: { id: "m5" } },
+    { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "bash", input: {} } },
+    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "tool_use" } },
+    { type: "message_stop" },
+  ];
+  const bodies = [];
+  const fetchImpl = async (_i, init) => {
+    bodies.push(JSON.parse(init.body));
+    return streamRes(bodies.length === 1 ? refusalEvents : toolEvents);
+  };
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
+  const body = { stream: true, output_config: { effort: "high" }, system: "orig", tools: [{ name: "bash" }], messages: [{ role: "user", content: "改一下 p2.md" }] };
+  const res = await wrapped("x", { body: JSON.stringify(body) });
+  const out = await res.text();
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].tool_choice, undefined);
+  assert.deepEqual(bodies[1].tool_choice, { type: "tool", name: "bash" });
+  assert.match(bodies[1].messages[0].content, /立即调用 bash/);
+  assert.match(out, /tool_use/);
+});

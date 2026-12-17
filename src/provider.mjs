@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs, trimImages } from "./fix.mjs";
+import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, isRefusal, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs, trimImages } from "./fix.mjs";
 
 export const PROVIDER_ID = "aws-quick-fix";
 export const PROVIDER_NAME = "AWS Quick Fix";
@@ -91,7 +91,7 @@ function streamDecision(protocol, j, st) {
       if (Array.isArray(d.tool_calls) && d.tool_calls.length) return "pass";
       if (typeof d.content === "string" && d.content) {
         st.text += d.content;
-        if (REFUSAL_RE.test(st.text)) return "retry";
+        if (isRefusal(st.text)) return "retry";
         if (st.text.trim().length >= 16 && !st.textReady) { st.textReady = true; st.textReadyAt = Date.now(); }
       }
       if (ch && ch.finish_reason) {
@@ -108,7 +108,7 @@ function streamDecision(protocol, j, st) {
     if (cb.type === "tool_use") { st.hasToolUse = true; return "pass"; }
     if (cb.type === "text" && typeof cb.text === "string") {
       st.text += cb.text;
-      if (REFUSAL_RE.test(st.text)) return "retry";
+      if (isRefusal(st.text)) return "retry";
       if (st.text.trim().length >= 16 && !st.textReady) { st.textReady = true; st.textReadyAt = Date.now(); }
     }
   }
@@ -117,7 +117,7 @@ function streamDecision(protocol, j, st) {
       st.thinking = (st.thinking || "") + j.delta.thinking;
     } else if (j.delta.type === "text_delta" && typeof j.delta.text === "string") {
       st.text += j.delta.text;
-      if (REFUSAL_RE.test(st.text)) return "retry";
+      if (isRefusal(st.text)) return "retry";
       if (st.text.trim().length >= 16 && !st.textReady) { st.textReady = true; st.textReadyAt = Date.now(); }
     }
   }

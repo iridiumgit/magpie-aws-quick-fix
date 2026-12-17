@@ -25,7 +25,7 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 ## 它做什么
 
 1. 注册供应商 `aws-quick-fix`，模型默认 `aws-quick-fix/claude-opus-5-5`、`aws-quick-fix/claude-sonnet-5-5`（可用 `models` 选项替换；若账号的上游 `/v1/models` 还有 `claude-haiku-5-5`，可自行加进 `models`，默认不添加，避免在只有两个模型的账号上出现不可用模型）。
-2. 请求带工具时缓冲一次上游回复：若 `stop_reason` 是 `refusal`、或正文自称不能/没有工具、或正文为空且没有 `tool_use`，就用 `tool_choice` 强制指定一个入口工具自动重发一次（Anthropic 用 `{type:"tool",name}`，OpenAI 用 `{type:"function",function:{name}}`）。
+2. 请求带工具时缓冲一次上游回复：若 `stop_reason` 是 `refusal`、或正文自称不能/没有工具/没有本地命令通道、要求用户自己在客户端运行命令、或正文为空且没有 `tool_use`，就用 `tool_choice` 强制指定一个入口工具自动重发一次（Anthropic 用 `{type:"tool",name}`，OpenAI 用 `{type:"function",function:{name}}`）。
 3. 重发拿到 `tool_use` 就交给客户端；重试非 2xx 时把上游错误原样返回客户端（不再用 200 + 空 body 伪装成功）；其它失败放行第一次回复；不带工具的请求一般原样流式透传（仅当图片数超过 `maxImages` 时裁剪）。
 4. 上游错误（SSE `error` 事件或非 2xx 响应）不再当成「模型拒绝工具」：按类型/状态分类，可重试的用指数退避（并尊重 `Retry-After`）原样重发当前请求体，默认最多重试 2 次；不可重试或重试用尽后把上游错误原样交给客户端，不再出现 HTTP 200 空 body。
 
@@ -52,7 +52,7 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 ## 测试
 
 ```sh
-node --test test/*.test.mjs    # 30 pass
+node --test test/*.test.mjs    # 32 pass
 ```
 
 ## 流式

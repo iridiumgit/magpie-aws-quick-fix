@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, detectReasoningLoop, trimImages } from "../src/fix.mjs";
+import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, detectReasoningLoop, trimImages, isRefusal } from "../src/fix.mjs";
 import { createAwsQuickFixHooks } from "../src/provider.mjs";
 
 test("pickTool prefers an action tool", () => {
@@ -155,4 +155,14 @@ test("trimImages handles openai image_url blocks and no-op limits", () => {
   assert.equal(r.body.messages[0].content[1].type, "image_url");
   assert.equal(trimImages(body, 11).omitted, 0);
   assert.equal(trimImages(body, 0).omitted, 0);
+});
+
+
+test("local-tool refusal phrasings are recognized", () => {
+  const sample = "要真正落地,请在能执行本地命令的客户端里运行上面的备份、替换和复制命令,或者把执行输出发给我,我再核对。我这边没有可用的本地命令通道(pwsh、ego-browser、读写 C:/IdeaProjects),所以我没有改动 p2.md、截图或 bug 清单。下面是只依据你附的截图整理的两份草稿,供你或 lead 落地。";
+  assert.equal(isRefusal(sample), true);
+  assert.equal(isRefusal("请在你的本地终端运行 npm test，然后把输出发给我。"), true);
+  assert.equal(isRefusal("I don't have a local shell or command tool here; please run this yourself in your terminal."), true);
+  assert.equal(isRefusal("已更新 p2.md，并重新生成了截图。"), false);
+  assert.equal(isRefusal("这次只改了 p2.md，没有改动其他文件。"), false);
 });
