@@ -90,3 +90,20 @@ test("repeating thinking stream is aborted and retried at high", async () => {
   assert.equal(bodies[1].tool_choice, undefined);
   assert.match(out, /直接回答/);
 });
+
+
+test("image-heavy requests are trimmed to the upstream limit before sending", async () => {
+  const bodies = [];
+  const fetchImpl = async (_i, init) => { bodies.push(JSON.parse(init.body)); return streamRes(goodText); };
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
+  const images = Array.from({ length: 12 }, (_, i) => ({ type: "image", source: { type: "base64", media_type: "image/png", data: "img" + i } }));
+  const body = { stream: true, output_config: { effort: "high" }, system: "orig", tools: [{ name: "bash" }], messages: [{ role: "user", content: images }] };
+  const res = await wrapped("x", { body: JSON.stringify(body) });
+  await res.text();
+  assert.equal(bodies.length, 1);
+  const content = bodies[0].messages[0].content;
+  const imgs = content.filter((b) => b.type === "image");
+  assert.equal(imgs.length, 10);
+  assert.equal(imgs[0].source.data, "img2");
+  assert.equal(content[0].type, "text");
+});

@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs } from "./fix.mjs";
+import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs, trimImages } from "./fix.mjs";
 
 export const PROVIDER_ID = "aws-quick-fix";
 export const PROVIDER_NAME = "AWS Quick Fix";
@@ -146,7 +146,9 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   const directHint = options.directHint !== false;
   const directHintText = String(options.directHintText || "Answer directly without deliberating.");
   const repeatDetect = options.repeatDetect !== false;
-  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0, loopStops: 0, errors: 0, errorRetries: 0, errorRetryOk: 0, errorGaveUp: 0 };
+  const rawMaxImages = options.maxImages;
+  const maxImages = rawMaxImages === undefined ? 10 : rawMaxImages === false || rawMaxImages === null ? 0 : Math.max(0, Math.floor(Number(rawMaxImages) || 0));
+  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0, loopStops: 0, errors: 0, errorRetries: 0, errorRetryOk: 0, errorGaveUp: 0, imagesTrimmed: 0 };
   const maxErrorRetries = Number.isInteger(options.maxErrorRetries) ? Math.max(0, options.maxErrorRetries) : 2;
   const graceMs = Number.isFinite(options.graceMs) ? Math.max(0, Number(options.graceMs)) : 400;
   const errorBaseMs = Number.isFinite(options.errorBaseMs) ? Number(options.errorBaseMs) : 700;
@@ -263,6 +265,15 @@ export function createToolFixFetch(options = {}, log = () => {}) {
     if (mode === "off" || typeof init.body !== "string" || !init.body) return baseFetch(input, init);
     let body;
     try { body = JSON.parse(init.body); } catch { return baseFetch(input, init); }
+    if (maxImages > 0) {
+      const trimmed = trimImages(body, maxImages);
+      if (trimmed.omitted > 0) {
+        body = trimmed.body;
+        init = { ...init, body: JSON.stringify(body) };
+        stats.imagesTrimmed += trimmed.omitted;
+        dbg({ phase: "image-trim", protocol, model: body.model, total: trimmed.total, kept: maxImages, omitted: trimmed.omitted });
+      }
+    }
     const tools = Array.isArray(body.tools) ? body.tools : [];
     if (!tools.length) return baseFetch(input, init);
 

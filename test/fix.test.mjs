@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, detectReasoningLoop } from "../src/fix.mjs";
+import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, detectReasoningLoop, trimImages } from "../src/fix.mjs";
 import { createAwsQuickFixHooks } from "../src/provider.mjs";
 
 test("pickTool prefers an action tool", () => {
@@ -111,4 +111,48 @@ test("usage hook falls back to key quota endpoint", async () => {
     const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", baseURL: "https://llmhub.uk/v1" }));
     assert.equal(u.balance, "$50.00");
   } finally { globalThis.fetch = old; }
+});
+
+
+test("trimImages keeps the newest 10 images and preserves the original body", () => {
+  const img = (n) => ({ type: "image", source: { type: "base64", media_type: "image/png", data: "img" + n } });
+  const countImages = (b) => {
+    let n = 0;
+    const walk = (c) => {
+      if (!Array.isArray(c)) return;
+      for (const x of c) {
+        if (x.type === "image" || x.type === "image_url") n++;
+        else if (Array.isArray(x.content)) walk(x.content);
+      }
+    };
+    for (const m of b.messages) walk(m.content);
+    return n;
+  };
+  const toolResult = { type: "tool_result", tool_use_id: "t1", content: [img(2)] };
+  for (let n = 3; n <= 12; n++) toolResult.content.push(img(n));
+  toolResult.content.push({ type: "text", text: "last" });
+  const body = { messages: [
+    { role: "user", content: [img(1), { type: "text", text: "start" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read_image", input: {} }] },
+    { role: "user", content: [toolResult] },
+  ] };
+  const r = trimImages(body, 10);
+  assert.equal(r.total, 12);
+  assert.equal(r.omitted, 2);
+  assert.equal(countImages(body), 12);
+  assert.equal(countImages(r.body), 10);
+  assert.equal(r.body.messages[0].content[0].type, "text");
+  assert.equal(r.body.messages[2].content[0].content[0].type, "text");
+  assert.equal(r.body.messages[2].content[0].content[1].source.data, "img3");
+  assert.equal(r.body.messages[2].content[0].content.at(-1).text, "last");
+});
+
+test("trimImages handles openai image_url blocks and no-op limits", () => {
+  const body = { messages: [{ role: "user", content: Array.from({ length: 11 }, (_, i) => ({ type: "image_url", image_url: { url: "data:image/png;base64," + i } })) }] };
+  const r = trimImages(body, 10);
+  assert.equal(r.omitted, 1);
+  assert.equal(r.body.messages[0].content[0].type, "text");
+  assert.equal(r.body.messages[0].content[1].type, "image_url");
+  assert.equal(trimImages(body, 11).omitted, 0);
+  assert.equal(trimImages(body, 0).omitted, 0);
 });

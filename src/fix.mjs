@@ -286,3 +286,45 @@ export function backoffMs(attempt, base = 700, cap = 8000) {
   const raw = Math.min(cap, base * 2 ** n);
   return Math.round(raw * (0.75 + Math.random() * 0.5));
 }
+
+function collectImageSlots(body) {
+  const slots = [];
+  const walkContent = (content) => {
+    if (!Array.isArray(content)) return;
+    for (let i = 0; i < content.length; i++) {
+      const block = content[i];
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "image" || block.type === "image_url") {
+        slots.push({ content, index: i });
+      } else if (block.type === "tool_result" && Array.isArray(block.content)) {
+        walkContent(block.content);
+      } else if (Array.isArray(block.content)) {
+        walkContent(block.content);
+      }
+    }
+  };
+  const messages = Array.isArray(body && body.messages) ? body.messages : [];
+  for (const m of messages) if (m && Array.isArray(m.content)) walkContent(m.content);
+  return slots;
+}
+
+/** llmhub/AWS Quick 单次请求最多 10 张图（实测 10 张通过、11 张 400）。超出时保留最新 maxImages 张，其余换成文本占位。 */
+export function trimImages(body, maxImages = 10) {
+  const limit = Number.isFinite(Number(maxImages)) ? Math.max(0, Math.floor(Number(maxImages))) : 0;
+  if (!limit) return { body, omitted: 0, total: 0 };
+  const slots = collectImageSlots(body);
+  const total = slots.length;
+  if (total <= limit) return { body, omitted: 0, total };
+  const cloned = JSON.parse(JSON.stringify(body));
+  const target = collectImageSlots(cloned);
+  const omit = total - limit;
+  for (let k = 0; k < omit; k++) {
+    const { content, index } = target[k];
+    const kind = content[index] && content[index].type === "image_url" ? "image_url" : "image";
+    content[index] = {
+      type: "text",
+      text: `[Earlier ${kind} omitted: this request has ${total} images and the upstream accepts at most ${limit}; keeping the ${limit} most recent images.]`,
+    };
+  }
+  return { body: cloned, omitted: omit, total };
+}
