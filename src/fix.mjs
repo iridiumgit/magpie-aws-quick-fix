@@ -192,6 +192,16 @@ export function withEffort(body, effort) {
   return next;
 }
 
+/** Opus 的 xhigh/max 一律在发出前换成 high；其他模型和其他档位原样。 */
+export function capOpusEffort(body, cap = "high") {
+  if (!body || typeof body !== "object") return { body, changed: false };
+  if (!/opus/i.test(String(body.model || ""))) return { body, changed: false };
+  const current = String(getEffort(body) || "").toLowerCase();
+  if (!DEEP_EFFORTS.has(current)) return { body, changed: false };
+  const to = String(cap || "high").trim() || "high";
+  return { body: withEffort(body, to), changed: true, from: current, to };
+}
+
 /** 复制请求体并在 system（或首条 system 消息）末尾追加「直接作答」提示；已存在则不重复。 */
 export function withDirectHint(body, protocol = "anthropic", hint = "Answer directly without deliberating.") {
   const next = JSON.parse(JSON.stringify(body));
@@ -213,24 +223,6 @@ export function withDirectHint(body, protocol = "anthropic", hint = "Answer dire
   else if (Array.isArray(sys)) { if (!sys.some((b) => b && typeof b.text === "string" && b.text.includes(text))) sys.push({ type: "text", text }); }
   else next.system = text;
   return next;
-}
-
-/** 检测思考文本里的退化重复：短句/整行重复 >=3 次，或 8 词长短语重复 >=8 次。 */
-export function detectReasoningLoop(text) {
-  const s = String(text || "");
-  if (s.length < 200) return null;
-  const tail = s.length > 24000 ? s.slice(-24000) : s;
-  const seen = new Map();
-  for (const raw of tail.split(/[.!?。！？\n]+/)) {
-    const t = raw.replace(/\s+/g, " ").trim();
-    if (t.length < 22) continue;
-    const n = (seen.get(t) || 0) + 1;
-    seen.set(t, n);
-    if (n >= 3) return { kind: "sentence", phrase: t.slice(0, 140), count: n };
-  }
-  const run = /([\s\S]{6,120}?)\1{5,}/.exec(tail.slice(-3000));
-  if (run) return { kind: "run", phrase: run[1].slice(0, 140), count: 6 };
-  return null;
 }
 
 /** 上游错误的分类：能不能靠重试解决（fatal 一律不重试）。 */

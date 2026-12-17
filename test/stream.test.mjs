@@ -32,22 +32,36 @@ test("effort and direct-hint helpers", () => {
   assert.equal(o.messages[0].content, "s\n\nHint");
 });
 
-test("empty turn at max effort downgrades to high with hint, no forced tool", async () => {
+test("Opus xhigh/max is capped to high before the first request", async () => {
+  const bodies = [];
+  const fetchImpl = async (_input, init) => { bodies.push(JSON.parse(init.body)); return streamRes(goodText); };
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
+  const base = { stream: true, system: "sys", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
+  await (await wrapped("x", { body: JSON.stringify({ ...base, model: "claude-opus-5-5", output_config: { effort: "max" } }) })).text();
+  await (await wrapped("x", { body: JSON.stringify({ ...base, model: "claude-opus-5-5", output_config: { effort: "xhigh" } }) })).text();
+  await (await wrapped("x", { body: JSON.stringify({ ...base, model: "claude-sonnet-5-5", output_config: { effort: "max" } }) })).text();
+  assert.equal(bodies.length, 3);
+  assert.equal(bodies[0].output_config.effort, "high");
+  assert.equal(bodies[1].output_config.effort, "high");
+  assert.equal(bodies[2].output_config.effort, "max");
+  assert.equal(bodies[0].system, "sys");
+  assert.match(bodies[2].system, /Answer directly without deliberating/);
+});
+
+test("empty turn is not downgraded; forced tool retry keeps the effort", async () => {
   const bodies = [];
   const fetchImpl = async (_input, init) => {
     bodies.push(JSON.parse(init.body));
     return streamRes(bodies.length === 1 ? emptyAtMax : goodText);
   };
   const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
-  const body = { model: "claude-opus-5-5", stream: true, max_tokens: 128000, output_config: { effort: "max" }, system: "sys", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
+  const body = { model: "claude-sonnet-5-5", stream: true, max_tokens: 128000, output_config: { effort: "max" }, system: "sys", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
   const res = await wrapped("https://example.invalid/v1/messages", { body: JSON.stringify(body) });
-  assert.equal(res.status, 200);
   const out = await res.text();
   assert.equal(bodies.length, 2);
   assert.equal(bodies[0].output_config.effort, "max");
-  assert.match(bodies[0].system, /Answer directly without deliberating/);
-  assert.equal(bodies[1].output_config.effort, "high");
-  assert.equal(bodies[1].tool_choice, undefined);
+  assert.equal(bodies[1].output_config.effort, "max");
+  assert.deepEqual(bodies[1].tool_choice, { type: "tool", name: "bash" });
   assert.match(out, /直接回答/);
 });
 
@@ -64,7 +78,7 @@ test("high effort is untouched and directHint can be disabled", async () => {
 });
 
 
-test("repeating thinking stream is aborted and retried at high", async () => {
+test("repeating thinking is passed through instead of being downgraded", async () => {
   let filler = "";
   for (let i = 0; i < 70; i++) filler += `Sentence number ${i} walks through a different detail of the drawing plan. `;
   const line = "Still working out the bicycle frame geometry and the wheel spacing.";
@@ -76,19 +90,14 @@ test("repeating thinking stream is aborted and retried at high", async () => {
     { type: "message_stop" },
   ];
   const bodies = [];
-  const fetchImpl = async (_i, init) => {
-    bodies.push(JSON.parse(init.body));
-    return streamRes(bodies.length === 1 ? loopEvents : goodText);
-  };
-  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
-  const body = { stream: true, output_config: { effort: "xhigh" }, system: "orig", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
+  const fetchImpl = async (_i, init) => { bodies.push(JSON.parse(init.body)); return streamRes(loopEvents); };
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, forceOnEmpty: false, debugLog: false, statsFile: false });
+  const body = { model: "claude-sonnet-5-5", stream: true, output_config: { effort: "xhigh" }, system: "orig", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
   const res = await wrapped("x", { body: JSON.stringify(body) });
   const out = await res.text();
-  assert.equal(bodies.length, 2);
+  assert.equal(bodies.length, 1);
   assert.equal(bodies[0].output_config.effort, "xhigh");
-  assert.equal(bodies[1].output_config.effort, "high");
-  assert.equal(bodies[1].tool_choice, undefined);
-  assert.match(out, /直接回答/);
+  assert.match(out, /Still working out the bicycle/);
 });
 
 

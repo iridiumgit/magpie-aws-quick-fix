@@ -26,8 +26,9 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 
 1. 注册供应商 `aws-quick-fix`，模型默认 `aws-quick-fix/claude-opus-5-5`、`aws-quick-fix/claude-sonnet-5-5`（可用 `models` 选项替换；若账号的上游 `/v1/models` 还有 `claude-haiku-5-5`，可自行加进 `models`，默认不添加，避免在只有两个模型的账号上出现不可用模型）。
 2. 请求带工具时缓冲一次上游回复：若 `stop_reason` 是 `refusal`、或正文自称不能/没有工具/没有本地命令通道、要求用户自己在客户端运行命令、或正文为空且没有 `tool_use`，就用 `tool_choice` 强制指定一个入口工具自动重发一次（Anthropic 用 `{type:"tool",name}`，OpenAI 用 `{type:"function",function:{name}}`）。
-3. 重发拿到 `tool_use` 就交给客户端；重试非 2xx 时把上游错误原样返回客户端（不再用 200 + 空 body 伪装成功）；其它失败放行第一次回复；不带工具的请求一般原样流式透传（仅当图片数超过 `maxImages` 时裁剪）。
+3. 重发拿到 `tool_use` 就交给客户端；重试非 2xx 时把上游错误原样返回客户端（不再用 200 + 空 body 伪装成功）；其它失败放行第一次回复；不带工具的请求一般原样流式透传（除 Opus 档位上限和图片裁剪外）。
 4. 上游错误（SSE `error` 事件或非 2xx 响应）不再当成「模型拒绝工具」：按类型/状态分类，可重试的用指数退避（并尊重 `Retry-After`）原样重发当前请求体，默认最多重试 2 次；不可重试或重试用尽后把上游错误原样交给客户端，不再出现 HTTP 200 空 body。
+5. **不再做事后降档**：空轮降档和重复思考降档两套自动重试已移除。改为在请求发出前做上限：模型名含 `opus` 且档位是 `xhigh`/`max` 时，直接把档位改成 `high` 再发（只发一次，不重试）；Sonnet 等其他模型不受影响。
 
 ## 选项（`magpie plugin options magpie-aws-quick-fix '<json>'`）
 
@@ -38,8 +39,7 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `mode`：`auto`（默认）/ `off`
 - `preferTools`：优先强制的工具名列表，默认 `["fl_bash","tool_list","tool_find","tool_search","run_code","run-code","str_replace_editor","bash","shell","exec","read","write","edit","grep","glob","search"]`（`fl_bash` 是 Windows x64 上 `dsh-flash-presets` 内置的 Bash 工具，工具名带下划线，优先于其他入口；接下来三项是发现类工具：`tool_list` 打开按需分组、`tool_find` 读 MCP 按需组 schema、`tool_search` 查找已安装但未声明的工具；请求里不存在时自动跳过）
 - `directHint`（默认 true）：当请求的推理档位是 `xhigh`/`max` 时，在 system 末尾追加 `directHintText`（默认 `Answer directly without deliberating.`），减少思考（Anthropic 官方提示，效果有限）
-- `emptyDowngrade`（默认 true）：流结束但没有任何可见文本/tool_use（空轮）且档位是 `xhigh`/`max` 时，自动把档位降到 `emptyEffortTo`（默认 `high`）重发一次，不强制工具
-- `repeatDetect`（默认 true）：在 `xhigh`/`max` 的流式思考里检测退化重复（≥22 字整句/整行重复 3 次，或同一 6–120 字片段连续重复 6 次以上），命中后主动取消上游并降到 `emptyEffortTo` 重发一次（同一次请求内只降一档，最多 1 次）
+- `opusEffortCap`（默认 `high`）：模型名含 `opus` 的请求若档位是 `xhigh`/`max`，发出前直接改写为 `high`，不重试、不降档；设为 `false` 可关闭。其他模型（包括 Sonnet）不受影响
 - `maxImages`（默认 10）：上游 AWS Quick 单次请求最多接受 10 张图片（实测 10 张通过、11 张返回 HTTP 400），超过时保留最新的 10 张、把更早的图片块替换成文本占位后再发；设为 `0`/`false` 关闭（此时超限会由上游报 400）
 - `balanceToken` / `balanceUserId`：New-API（如 llmhub.uk）查账户余额需要网站「系统访问令牌」和用户 ID；不填时自动复用 Magpie 里同主机供应商的 `balanceURL`/`balanceToken`/`New-Api-User`，再不行退回用 API Key 查 key 级额度（`/api/usage/token`）
 - `balanceInherit`（默认 true）：是否允许自动复用 Magpie 同主机供应商的余额凭据；`balanceQuotaPerUnit`（默认 500000）

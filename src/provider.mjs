@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, isRefusal, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs, trimImages } from "./fix.mjs";
+import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, isRefusal, openAiFinish, getEffort, withDirectHint, DEEP_EFFORTS, capOpusEffort, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs, trimImages } from "./fix.mjs";
 
 export const PROVIDER_ID = "aws-quick-fix";
 export const PROVIDER_NAME = "AWS Quick Fix";
@@ -141,11 +141,9 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   const mode = options.mode === "off" ? "off" : "auto";
   const protocol = options.protocol === "openai" ? "openai" : "anthropic";
   const holdMs = Number.isFinite(options.holdMs) ? Number(options.holdMs) : 15000;
-  const emptyDowngrade = options.emptyDowngrade !== false;
-  const emptyEffortTo = typeof options.emptyEffortTo === "string" && options.emptyEffortTo.trim() ? options.emptyEffortTo.trim() : "high";
   const directHint = options.directHint !== false;
   const directHintText = String(options.directHintText || "Answer directly without deliberating.");
-  const repeatDetect = options.repeatDetect !== false;
+  const opusEffortCap = options.opusEffortCap === false ? "" : (typeof options.opusEffortCap === "string" && options.opusEffortCap.trim() ? options.opusEffortCap.trim() : "high");
   const rawMaxImages = options.maxImages;
   const maxImages = rawMaxImages === undefined ? 10 : rawMaxImages === false || rawMaxImages === null ? 0 : Math.max(0, Math.floor(Number(rawMaxImages) || 0));
   const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0, loopStops: 0, errors: 0, errorRetries: 0, errorRetryOk: 0, errorGaveUp: 0, imagesTrimmed: 0 };
@@ -187,7 +185,7 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   };
 
   // 读一个流式响应：在 holdMs 内等决定；决定 pass 则把已缓存的字节和后续流原样接上。
-  async function holdStream(res, repeatCheck = false) {
+  async function holdStream(res) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const held = [];
@@ -202,11 +200,6 @@ export function createToolFixFetch(options = {}, log = () => {}) {
       let j; try { j = JSON.parse(raw); } catch { return null; }
       const d = streamDecision(protocol, j, st);
       if (d) return d;
-      if (repeatCheck && st.thinking.length >= 4000 && st.thinking.length - st.loopChecked >= 800) {
-        st.loopChecked = st.thinking.length;
-        const hit = detectReasoningLoop(st.thinking);
-        if (hit) { st.loop = hit; return "repeat"; }
-      }
       return null;
     };
     let decision = null;
@@ -274,6 +267,14 @@ export function createToolFixFetch(options = {}, log = () => {}) {
         dbg({ phase: "image-trim", protocol, model: body.model, total: trimmed.total, kept: maxImages, omitted: trimmed.omitted });
       }
     }
+    if (opusEffortCap) {
+      const capped = capOpusEffort(body, opusEffortCap);
+      if (capped.changed) {
+        body = capped.body;
+        init = { ...init, body: JSON.stringify(body) };
+        dbg({ phase: "effort-cap", protocol, model: body.model, from: capped.from, to: capped.to });
+      }
+    }
     const tools = Array.isArray(body.tools) ? body.tools : [];
     if (!tools.length) return baseFetch(input, init);
 
@@ -288,10 +289,9 @@ export function createToolFixFetch(options = {}, log = () => {}) {
 
     if (isStream && firstRes.body && firstRes.ok) {
       let res = firstRes, curBody = body, curTools = tools;
-      let attempt = 0, downgradeLeft = emptyDowngrade ? 1 : 0, errAttempt = 0;
+      let attempt = 0, errAttempt = 0;
       while (true) {
-        const deepNow = isDeepEffort(curBody);
-        const part = await holdStream(res, repeatDetect && deepNow);
+        const part = await holdStream(res);
         const info = { text: part.st.text, hasToolUse: part.st.hasToolUse, stopReason: part.st.stopReason, error: part.st.upstreamError || null };
         if (part.decision === "error") {
           // 上游自己坏了：退避重试（不改请求体），重试用尽就把错误原样交给客户端。
@@ -330,31 +330,7 @@ export function createToolFixFetch(options = {}, log = () => {}) {
           dbg({ phase: "error-give-up", protocol, errType: cls.type, message: cls.message });
           return passResponse(res, part);
         }
-        const emptyReply = !info.hasToolUse && !String(info.text || "").trim();
         const curEffort = getEffort(curBody);
-        const loopHit = part.decision === "repeat";
-        if ((loopHit || (part.decision === "retry" && emptyReply)) && deepNow && downgradeLeft > 0) {
-          try { part.reader.cancel().catch(() => {}); } catch {}
-          downgradeLeft--;
-          if (loopHit) stats.loopStops++;
-          const nextBody = withEffort(curBody, emptyEffortTo);
-          stats.downgraded++;
-          dbg({ phase: loopHit ? "repeat-downgrade" : "downgrade", protocol, model: curBody.model, from: curEffort, to: emptyEffortTo, stop: info.stopReason, hasToolUse: info.hasToolUse, loop: part.st.loop || null, text: "", tools: curTools.map((t) => t && t.name) });
-          try {
-            const dres = await baseFetch(input, { ...init, body: JSON.stringify(nextBody) });
-            if (!dres.body || !dres.ok) {
-              log("downgrade http " + dres.status);
-              const dtext = await dres.text().catch(() => "");
-              return rebuild(dres.ok ? res : dres, dtext || part.st.raw);
-            }
-            res = dres; curBody = nextBody;
-            continue;
-          } catch (e) {
-            log("downgrade failed: " + String(e && e.message || e));
-            dbg({ phase: "downgrade-failed", protocol, message: String((e && e.message) || e).slice(0, 200) });
-            return rebuild(res, part.st.raw);
-          }
-        }
         const forceFlag = part.decision === "retry" && shouldForce(info, { tools: curTools }, options);
         dbg({ phase: attempt ? "retry" : "first", protocol, model: curBody.model, stream: isStream, stop: info.stopReason, hasToolUse: info.hasToolUse, decision: part.decision, force: forceFlag, effort: curEffort, text: String(info.text || "").slice(0, 200), tools: curTools.map((t) => t && t.name) });
         if (!forceFlag) {
@@ -411,21 +387,6 @@ export function createToolFixFetch(options = {}, log = () => {}) {
       firstText = await nres.text();
       info = inspectReply(firstText, isStream, protocol);
       if (firstRes.ok && !(info && info.error)) stats.errorRetryOk++;
-    }
-    if (!isStream && firstRes.ok && emptyDowngrade && isDeepEffort(body) && !info.hasToolUse && !String(info.text || "").trim()) {
-      const nextBody = withEffort(body, emptyEffortTo);
-      try {
-        const dres = await baseFetch(input, { ...init, body: JSON.stringify(nextBody) });
-        const dtext = await dres.text();
-        if (!dres.ok) {
-          log("downgrade http " + dres.status);
-          dbg({ phase: "downgrade-http", protocol, http: dres.status, bytes: dtext.length });
-          return rebuild(dres, dtext);
-        }
-        stats.downgraded++;
-        dbg({ phase: "downgrade", protocol, model: body.model, from: getEffort(body), to: emptyEffortTo, stop: inspectReply(dtext, false, protocol).stopReason });
-        firstRes = dres; firstText = dtext; info = inspectReply(firstText, false, protocol); body = nextBody;
-      } catch (e) { log("downgrade failed: " + String(e && e.message || e)); }
     }
     const forceFlag = shouldForce(info, body, options);
     dbg({ phase: "first", protocol, model: body.model, stream: isStream, stop: info.stopReason, hasToolUse: info.hasToolUse, effort: getEffort(body), text: String(info.text || "").slice(0, 200), tools: tools.map((t) => t && t.name), force: forceFlag });

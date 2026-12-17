@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, detectReasoningLoop, trimImages, isRefusal } from "../src/fix.mjs";
+import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, trimImages, isRefusal } from "../src/fix.mjs";
 import { createAwsQuickFixHooks } from "../src/provider.mjs";
 
 test("pickTool prefers an action tool", () => {
@@ -63,18 +63,6 @@ test("normalizeModels accepts strings and objects", () => {
   const m = normalizeModels([{ id: "x", name: "X", context: 123, output: 45 }])[0];
   assert.equal(m.context, 123);
   assert.equal(m.id, "x");
-});
-
-
-test("detectReasoningLoop flags repeated reasoning lines", () => {
-  assert.equal(detectReasoningLoop("x"), null);
-  let filler = "";
-  for (let i = 0; i < 60; i++) filler += `Sentence number ${i} walks through a different detail of the drawing plan. `;
-  assert.equal(detectReasoningLoop(filler), null);
-  const line = "Still working out the bicycle frame geometry and the wheel spacing.";
-  const hit = detectReasoningLoop(filler + line + " " + line + " " + line);
-  assert.equal(hit && hit.kind, "sentence");
-  assert.match(hit.phrase, /bicycle frame geometry/);
 });
 
 
