@@ -10,6 +10,12 @@ test("pickTool prefers an action tool", () => {
   assert.equal(pickTool([]), null);
 });
 
+test("pickTool prioritizes Windows fl_bash", () => {
+  assert.equal(pickTool([{ name: "tool_list" }, { name: "fl_bash" }, { name: "run_code" }]), "fl_bash");
+  assert.equal(pickTool([{ name: "run_code" }, { name: "fl_bash" }]), "fl_bash");
+  assert.equal(pickTool([{ name: "fl_bash" }]), "fl_bash");
+});
+
 test("parseSse sees a tool_use block", () => {
   const sse = [
     'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"read_file"}}',
