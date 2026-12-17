@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, isRefusal, openAiFinish, getEffort, withDirectHint, DEEP_EFFORTS, capOpusEffort, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs, trimImages } from "./fix.mjs";
+import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, isRefusal, openAiFinish, getEffort, withDirectHint, withToolReminder, CLIENT_TOOL_REMINDER, DEEP_EFFORTS, capOpusEffort, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs, trimImages } from "./fix.mjs";
 
 export const PROVIDER_ID = "aws-quick-fix";
 export const PROVIDER_NAME = "AWS Quick Fix";
@@ -143,6 +143,8 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   const holdMs = Number.isFinite(options.holdMs) ? Number(options.holdMs) : 15000;
   const directHint = options.directHint !== false;
   const directHintText = String(options.directHintText || "Answer directly without deliberating.");
+  const toolReminder = options.toolReminder !== false;
+  const toolReminderText = String(options.toolReminderText || CLIENT_TOOL_REMINDER);
   const opusEffortCap = options.opusEffortCap === false ? "" : (typeof options.opusEffortCap === "string" && options.opusEffortCap.trim() ? options.opusEffortCap.trim() : "high");
   const rawMaxImages = options.maxImages;
   const maxImages = rawMaxImages === undefined ? 10 : rawMaxImages === false || rawMaxImages === null ? 0 : Math.max(0, Math.floor(Number(rawMaxImages) || 0));
@@ -283,6 +285,10 @@ export function createToolFixFetch(options = {}, log = () => {}) {
     let firstInit = init;
     if (directHint && isDeepEffort(body)) {
       body = withDirectHint(body, protocol, directHintText);
+      firstInit = { ...init, body: JSON.stringify(body) };
+    }
+    if (toolReminder) {
+      body = withToolReminder(body, protocol, toolReminderText);
       firstInit = { ...init, body: JSON.stringify(body) };
     }
     let firstRes = await baseFetch(input, firstInit);

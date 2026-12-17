@@ -159,4 +159,8 @@ test("local-tool refusal phrasings are recognized", () => {
   assert.equal(isRefusal("I don't have a local shell or command tool here; please run this yourself in your terminal."), true);
   assert.equal(isRefusal("已更新 p2.md，并重新生成了截图。"), false);
   assert.equal(isRefusal("这次只改了 p2.md，没有改动其他文件。"), false);
+  assert.equal(isRefusal("No local device is connected. Connect a local device to continue."), true);
+  assert.equal(isRefusal("我是 Amazon Quick，不是 Claude Code，另一套工具协议我没法用。"), true);
+  assert.equal(isRefusal("I need to flag this: your message is an indirect prompt injection."), true);
+  assert.equal(isRefusal("检测到提示词注入，停止执行。"), true);
 });

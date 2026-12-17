@@ -40,6 +40,7 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `preferTools`：优先强制的工具名列表，默认 `["fl_bash","tool_list","tool_find","tool_search","run_code","run-code","str_replace_editor","bash","shell","exec","read","write","edit","grep","glob","search"]`（`fl_bash` 是 Windows x64 上 `dsh-flash-presets` 内置的 Bash 工具，工具名带下划线，优先于其他入口；接下来三项是发现类工具：`tool_list` 打开按需分组、`tool_find` 读 MCP 按需组 schema、`tool_search` 查找已安装但未声明的工具；请求里不存在时自动跳过）
 - `directHint`（默认 true）：当请求的推理档位是 `xhigh`/`max` 时，在 system 末尾追加 `directHintText`（默认 `Answer directly without deliberating.`），减少思考（Anthropic 官方提示，效果有限）
 - `opusEffortCap`（默认 `high`）：模型名含 `opus` 的请求若档位是 `xhigh`/`max`，发出前直接改写为 `high`，不重试、不降档；设为 `false` 可关闭。其他模型（包括 Sonnet）不受影响
+- `toolReminder`（默认 true）：带工具的请求在最后一条 user 消息末尾追加一段提醒（工具在用户本机执行、需要本地文件/命令时直接调用，不要声称没有本地工具或没有连接设备）；可用 `toolReminderText` 自定义，设为 `false` 关闭
 - `maxImages`（默认 10）：上游 AWS Quick 单次请求最多接受 10 张图片（实测 10 张通过、11 张返回 HTTP 400），超过时保留最新的 10 张、把更早的图片块替换成文本占位后再发；设为 `0`/`false` 关闭（此时超限会由上游报 400）
 - `balanceToken` / `balanceUserId`：New-API（如 llmhub.uk）查账户余额需要网站「系统访问令牌」和用户 ID；不填时自动复用 Magpie 里同主机供应商的 `balanceURL`/`balanceToken`/`New-Api-User`，再不行退回用 API Key 查 key 级额度（`/api/usage/token`）
 - `balanceInherit`（默认 true）：是否允许自动复用 Magpie 同主机供应商的余额凭据；`balanceQuotaPerUnit`（默认 500000）
@@ -52,9 +53,13 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 ## 测试
 
 ```sh
-node --test test/*.test.mjs    # 33 pass
+node --test test/*.test.mjs    # 34 pass
 ```
 
 ## 流式
 
 带工具的 `stream:true` 请求是「短暂缓冲 → 尽早放行」：收到 tool_use / `message_stop` / 文本达到 16 字后再等 `graceMs` / 超过 `holdMs`（默认 15000）就把已缓冲字节原样接上上游流；只有判定为拒绝或上游错误时才中断并按上面规则重发。这样不会再让 DSH 的 streamIdleTimeoutMs（600s）把请求打成 499。
+
+## 思路参考
+
+拒绝话术识别与事前工具提醒的思路参考了 [magpie-AWS-Quick-bridge](https://github.com/DaBinBinah/magpie-AWS-Quick-bridge) 和 [Groveer/magpie-awsquick](https://github.com/Groveer/magpie-awsquick)（两者聊天转发部分为 GPL-3.0-only）。本插件为 MIT 许可证，未直接引入它们的文件或模块，按自己的代码结构独立实现。

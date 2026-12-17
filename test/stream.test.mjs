@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createToolFixFetch } from "../src/provider.mjs";
-import { getEffort, withEffort, withDirectHint } from "../src/fix.mjs";
+import { getEffort, withEffort, withDirectHint, withToolReminder } from "../src/fix.mjs";
 
 const sse = (events) => events.map((e) => "event: " + e.type + "\ndata: " + JSON.stringify(e) + "\n\n").join("");
 const streamRes = (events) => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(sse(events))); c.close(); } }), { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -30,6 +30,16 @@ test("effort and direct-hint helpers", () => {
   assert.equal(withDirectHint(h, "anthropic", "Answer directly without deliberating.").system, h.system);
   const o = withDirectHint({ messages: [{ role: "system", content: "s" }, { role: "user", content: "u" }] }, "openai", "Hint");
   assert.equal(o.messages[0].content, "s\n\nHint");
+});
+
+test("tool reminder is appended to the last user message once", () => {
+  const b = { messages: [{ role: "system", content: "s" }, { role: "user", content: "hi" }] };
+  const o = withToolReminder(b, "anthropic", "REM");
+  assert.equal(o.messages[1].content, "hi\n\nREM");
+  assert.equal(withToolReminder(o, "anthropic", "REM").messages[1].content, "hi\n\nREM");
+  assert.equal(b.messages[1].content, "hi");
+  const a = withToolReminder({ messages: [{ role: "user", content: [{ type: "image", source: {} }] }] }, "anthropic", "REM");
+  assert.equal(a.messages[0].content.at(-1).text, "REM");
 });
 
 test("Opus xhigh/max is capped to high before the first request", async () => {
@@ -146,7 +156,9 @@ test("streaming local-tool refusal triggers forced tool retry", async () => {
   const out = await res.text();
   assert.equal(bodies.length, 2);
   assert.equal(bodies[0].tool_choice, undefined);
+  assert.match(bodies[0].messages[0].content, /Note from my agent/);
   assert.deepEqual(bodies[1].tool_choice, { type: "tool", name: "bash" });
+  assert.match(bodies[1].messages[0].content, /Note from my agent/);
   assert.match(bodies[1].messages[0].content, /立即调用 bash/);
   assert.match(out, /tool_use/);
 });

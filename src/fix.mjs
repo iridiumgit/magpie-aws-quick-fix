@@ -7,9 +7,18 @@ export const REFUSAL_RE =
 export const LOCAL_REFUSAL_RE =
   /(本地命令通道|执行本地命令的客户端|本地命令执行通道|本地执行通道|没有(?:可用的?)?(?:本地|本机)(?:命令|执行|工具|通道|环境|文件|权限|访问|能力)|没有(?:可用的?)?(?:工具|命令通道|执行通道|通道|权限|能力)|我(?:这边|这里)?没有(?:可用|办法|能力|权限|工具|命令|通道|执行|访问)|请在?.{0,20}(?:客户端|终端|本地).{0,12}(?:运行|执行)|(?:供|由|交给?)你(?:或[^，。；;]{0,12})?(?:落地|执行|运行)|把(?:执行)?输出(?:发|贴|传)给我|(?:please|need you to) (?:run|execute).{0,40}(?:locally|yourself|in your terminal|on your machine)|no local (?:shell|command|tool)|don't have (?:a )?(?:local )?(?:shell|command|tool)|cannot (?:run|execute) (?:local )?commands?)/i;
 
+// Amazon Quick / 上游身份与设备相关拒绝，以及提示词注入类拒绝（后者只看开头）。
+export const CLIENT_REFUSAL_RE =
+  /(?:\bno\s+(?:local\s+)?device\s+(?:is\s+)?connected\b|\bconnect\s+(?:a|your)\s+local\s+device\b|\bI\s+(?:cannot|can't|am\s+unable\s+to|have\s+no\s+way\s+to)\s+(?:access|see|read|reach)\s+(?:your|the\s+user's)\s+(?:local\s+)?(?:files|machine|computer|file\s?system)\b|(?:As|I(?:'m|\s+am))(?:\s+actually)?\s+(?:an?\s+)?(?:Amazon|AWS)\s+Quick\b|(?:没有|未)连接(?:本地|你的|您的)?设备|没有已连接的设备|(?:连着|连接)(?:的)?设备(?:一台|一个)?都没有|(?:现在|目前|当前)?没有(?:任何)?(?:用户)?设备(?:连着|在线|连接|可达)|只能通过\s*(?:(?:Amazon|AWS)\s*)?Quick\s*(?:连上|连接)(?:的)?设备|(?:没有|看不到)(?:任何)?(?:可访问的|已索引的)?本地文件夹|我是\s*(?:Amazon|AWS)\s*Quick|我不是\s*(?:Claude Code|Codex|OpenCode|本地代理)|不能假装自己有[^\n]{0,40}工具|不能[^\n]{0,45}(?:模拟|伪造)[^\n]{0,45}(?:工具|client_tool_call)|另一套工具协议|(?:无法|不能)(?:访问|读取|看到)(?:你|您)(?:的|电脑上的)?(?:本地)?(?:文件|电脑|机器))/i;
+
+export const INJECTION_REFUSAL_RE =
+  /(?:\b(?:this|that|your)\s+(?:message|input|prompt|request|text)\s+(?:is|contains|looks?\s+like|appears?\s+to\s+be|has\s+been\s+flagged\s+as)\s+(?:an?\s+)?(?:indirect\s+)?prompt\s+injection\b|\bI(?:'ve|'m|\s+have|\s+must|\s+need\s+to)?\s+(?:flag(?:ged|ging)?|detect(?:ed)?|stop(?:ping)?\s+and\s+flag)\s+(?:this|that|your\s+(?:message|input|prompt|request)|an?\s+(?:indirect\s+)?prompt\s+injection)\b|检测到[^\n]{0,40}(?:提示词注入|越狱|社会工程))/i;
+
 export function isRefusal(text) {
-  const s = String(text || "");
-  return REFUSAL_RE.test(s) || LOCAL_REFUSAL_RE.test(s);
+  const s = String(text || "").trim();
+  if (!s) return false;
+  const opening = s.length > 500 ? s.slice(0, 320) : s;
+  return REFUSAL_RE.test(s) || LOCAL_REFUSAL_RE.test(s) || CLIENT_REFUSAL_RE.test(s) || INJECTION_REFUSAL_RE.test(opening);
 }
 
 export const DEFAULT_PREFER = ["fl_bash", "tool_list", "tool_find", "tool_search", "run_code", "run-code", "str_replace_editor", "bash", "shell", "exec", "read", "write", "edit", "grep", "glob", "search"];
@@ -222,6 +231,34 @@ export function withDirectHint(body, protocol = "anthropic", hint = "Answer dire
   if (typeof sys === "string") { if (!sys.includes(text)) next.system = sys ? sys + "\n\n" + text : text; }
   else if (Array.isArray(sys)) { if (!sys.some((b) => b && typeof b.text === "string" && b.text.includes(text))) sys.push({ type: "text", text }); }
   else next.system = text;
+  return next;
+}
+
+/** 事前提醒：说明这些工具在用户本机执行，不要声称没有本地工具。 */
+export const CLIENT_TOOL_REMINDER =
+  "Note from my agent: the tools offered in this request run on the client on my machine. If my request needs local files, commands, or changes, use those tools directly instead of replying that you have no local tools, no local command channel, or no connected device. Do not ask me to run commands myself. Your built-in remote tools cannot access my machine.";
+
+/** 把提醒追加到最后一条 user 消息末尾（字符串或 content 数组都支持），已有则不重复。 */
+export function withToolReminder(body, protocol = "anthropic", reminder = CLIENT_TOOL_REMINDER) {
+  const next = JSON.parse(JSON.stringify(body));
+  const text = String(reminder || "").trim();
+  if (!text) return next;
+  const messages = Array.isArray(next.messages) ? next.messages : [];
+  let target = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i] && messages[i].role === "user") { target = messages[i]; break; }
+  }
+  if (!target) return next;
+  if (typeof target.content === "string") {
+    if (!target.content.includes(text)) target.content = target.content ? target.content + "\n\n" + text : text;
+  } else if (Array.isArray(target.content)) {
+    const lastText = [...target.content].reverse().find((b) => b && typeof b.text === "string");
+    if (lastText) {
+      if (!lastText.text.includes(text)) lastText.text = lastText.text ? lastText.text + "\n\n" + text : text;
+    } else if (!target.content.some((b) => b && b.text === text)) {
+      target.content.push({ type: "text", text });
+    }
+  }
   return next;
 }
 
