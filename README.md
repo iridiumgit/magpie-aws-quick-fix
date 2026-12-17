@@ -24,9 +24,10 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 
 ## 它做什么
 
-1. 注册供应商 `aws-quick-fix`，模型默认 `aws-quick-fix/claude-opus-5-5`、`aws-quick-fix/claude-sonnet-5-5`（可用 `models` 选项替换）。
+1. 注册供应商 `aws-quick-fix`，模型默认 `aws-quick-fix/claude-opus-5-5`、`aws-quick-fix/claude-sonnet-5-5`（可用 `models` 选项替换；若账号的上游 `/v1/models` 还有 `claude-haiku-5-5`，可自行加进 `models`，默认不添加，避免在只有两个模型的账号上出现不可用模型）。
 2. 请求带工具时缓冲一次上游回复：若 `stop_reason` 是 `refusal`、或正文自称不能/没有工具、或正文为空且没有 `tool_use`，就用 `tool_choice` 强制指定一个入口工具自动重发一次（Anthropic 用 `{type:"tool",name}`，OpenAI 用 `{type:"function",function:{name}}`）。
-3. 重发拿到 `tool_use` 就交给客户端；仍失败则原样返回第一次回复（失败放行，不阻塞）；不带工具的请求完全原样流式透传。
+3. 重发拿到 `tool_use` 就交给客户端；重试非 2xx 时把上游错误原样返回客户端（不再用 200 + 空 body 伪装成功）；其它失败放行第一次回复；不带工具的请求完全原样流式透传。
+4. 上游错误（SSE `error` 事件或非 2xx 响应）不再当成「模型拒绝工具」：按类型/状态分类，可重试的用指数退避（并尊重 `Retry-After`）原样重发当前请求体，默认最多重试 2 次；不可重试或重试用尽后把上游错误原样交给客户端，不再出现 HTTP 200 空 body。
 
 ## 选项（`magpie plugin options magpie-aws-quick-fix '<json>'`）
 
@@ -41,14 +42,18 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `repeatDetect`（默认 true）：在 `xhigh`/`max` 的流式思考里检测退化重复（≥22 字整句/整行重复 3 次，或同一 6–120 字片段连续重复 6 次以上），命中后主动取消上游并降到 `emptyEffortTo` 重发一次（同一次请求内只降一档，最多 1 次）
 - `balanceToken` / `balanceUserId`：New-API（如 llmhub.uk）查账户余额需要网站「系统访问令牌」和用户 ID；不填时自动复用 Magpie 里同主机供应商的 `balanceURL`/`balanceToken`/`New-Api-User`，再不行退回用 API Key 查 key 级额度（`/api/usage/token`）
 - `balanceInherit`（默认 true）：是否允许自动复用 Magpie 同主机供应商的余额凭据；`balanceQuotaPerUnit`（默认 500000）
-- `maxRetries`（默认 1）、`forceOnEmpty`（默认 true）、`nudge`（默认 true）、`nudgeText`、`debugLog`（路径）
+- `maxRetries`（默认 1）、`forceOnEmpty`（默认 true）、`nudge`（默认 true）、`nudgeText`
+- `maxErrorRetries`（默认 2）：上游错误（SSE error / 429 / 5xx 等可重试错误）最多重试几次；错误重试不修改请求体
+- `errorBaseMs`（默认 700）、`errorCapMs`（默认 8000）：错误重试指数退避基数与封顶（毫秒），另带 0.75–1.25 抖动；上游 `Retry-After` 更长时以它为准
+- `graceMs`（默认 400）：流式文本达到 16 字后继续缓冲观察 `graceMs`，用来接住「先出文字、很快又报错」的失败并整体重试；期间收到 `message_stop` / `tool_use` 会立即放行。超过该窗口后已经发给客户端的字节无法回滚，后续错误只能透传
+- `debugLog`：默认开启，写到 `~/.config/magpie/logs/aws-quick-fix.jsonl`（超过 2MB 轮转为 `.1`）；设为 `false` 或 `"off"` 关闭，也可填自定义路径。`statsFile` 默认 `~/.config/magpie/logs/aws-quick-fix-stats.json`，设为 `false` 关闭
 
 ## 测试
 
 ```sh
-node --test test/*.test.mjs    # 14 pass
+node --test test/*.test.mjs    # 27 pass
 ```
 
 ## 流式
 
-带工具的 `stream:true` 请求现在是「短暂缓冲 → 尽早放行」：收到 tool_use / 16 字正常文本 / 超过 `holdMs`（默认 15000）立刻把已缓冲字节原样接上上游流；只有判定为拒绝时才中断重发。这样不会再让 DSH 的 streamIdleTimeoutMs（600s）把请求打成 499。
+带工具的 `stream:true` 请求是「短暂缓冲 → 尽早放行」：收到 tool_use / `message_stop` / 文本达到 16 字后再等 `graceMs` / 超过 `holdMs`（默认 15000）就把已缓冲字节原样接上上游流；只有判定为拒绝或上游错误时才中断并按上面规则重发。这样不会再让 DSH 的 streamIdleTimeoutMs（600s）把请求打成 499。

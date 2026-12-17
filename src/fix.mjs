@@ -222,3 +222,67 @@ export function detectReasoningLoop(text) {
   if (run) return { kind: "run", phrase: run[1].slice(0, 140), count: 6 };
   return null;
 }
+
+/** 上游错误的分类：能不能靠重试解决（fatal 一律不重试）。 */
+export function classifyUpstreamError(err = {}) {
+  const raw = err && typeof err === "object" ? err : {};
+  const nested = raw.error && typeof raw.error === "object" ? raw.error : null;
+  const type = String((nested && nested.type) || (raw.type && raw.type !== "error" ? raw.type : "") || "").toLowerCase();
+  const message = String((nested && nested.message) || raw.message || "");
+  const status = Number((raw.status || (nested && nested.status)) || 0) || 0;
+  const all = (type + " " + message).toLowerCase();
+  const fatal = /context|prompt is too long|max_tokens|invalid_request|invalid api key|authentication|permission|not_found|billing|quota|insufficient|content_policy|content_filter|model_not_found|no available (channel|model)|模型不存在|无可用(渠道|模型)|无效的模型|余额不足|欠费/.test(all);
+  const retryableType = /rate_limit|overloaded|api_error|server_error|timeout|unavailable|internal/.test(all) || /http_(408|409|425|429|5\d\d)/.test(type);
+  const retryableStatus = status === 408 || status === 409 || status === 425 || status === 429 || status >= 500;
+  // 流内 error 事件通常以 HTTP 200 到达，没有错误状态码可依；除非命中不可重试特征，按临时故障处理。
+  const streamEvent = !status || status === 200;
+  return {
+    type: type || (status ? "http_" + status : "unknown"),
+    message: message.slice(0, 300),
+    status,
+    retryable: !fatal && (retryableStatus || retryableType || streamEvent),
+  };
+}
+
+/** 从上游错误响应体（JSON 或纯文本）提取 type/message 并分类。 */
+export function parseUpstreamError(text, status = 0) {
+  const raw = String(text || "");
+  let type = "";
+  let message = raw;
+  try {
+    const j = JSON.parse(raw);
+    if (j && typeof j === "object") {
+      if (j.error && typeof j.error === "object") {
+        type = String(j.error.type || (j.type && j.type !== "error" ? j.type : "") || "");
+        message = String(j.error.message || j.message || raw);
+      } else if (typeof j.error === "string") {
+        type = String(j.type && j.type !== "error" ? j.type : "");
+        message = j.error;
+      } else {
+        type = String(j.type || "");
+        message = String(j.message || raw);
+      }
+    }
+  } catch {}
+  return classifyUpstreamError({ type, message, status });
+}
+
+/** Retry-After 头或错误文案里的 "retry after 20s" 解成毫秒（上限 60s）。 */
+export function parseRetryAfterMs(value) {
+  if (value == null) return 0;
+  const s = String(value).trim();
+  if (!s) return 0;
+  if (/^\d+(\.\d+)?$/.test(s)) return Math.min(60000, Math.round(Number(s) * 1000));
+  const m = /retry[- _]?after[^0-9]{0,12}(\d+(?:\.\d+)?)/i.exec(s);
+  if (m) return Math.min(60000, Math.round(Number(m[1]) * 1000));
+  const at = Date.parse(s);
+  if (Number.isFinite(at)) return Math.max(0, Math.min(60000, at - Date.now()));
+  return 0;
+}
+
+/** 指数退避 + 抖动：错误重试用，避免限流时打得更狠。 */
+export function backoffMs(attempt, base = 700, cap = 8000) {
+  const n = Math.max(0, Number(attempt) || 0);
+  const raw = Math.min(cap, base * 2 ** n);
+  return Math.round(raw * (0.75 + Math.random() * 0.5));
+}

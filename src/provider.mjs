@@ -1,7 +1,7 @@
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop } from "./fix.mjs";
+import { inspectReply, pickTool, shouldForce, buildRetryBody, normalizeModels, DEFAULT_PREFER, REFUSAL_RE, openAiFinish, getEffort, withEffort, withDirectHint, DEEP_EFFORTS, detectReasoningLoop, classifyUpstreamError, parseUpstreamError, parseRetryAfterMs, backoffMs } from "./fix.mjs";
 
 export const PROVIDER_ID = "aws-quick-fix";
 export const PROVIDER_NAME = "AWS Quick Fix";
@@ -69,9 +69,19 @@ function streamFromReader(reader, held, pending) {
   });
 }
 
-// 读流事件，返回 "pass" | "retry" | null（还不能决定）。
+// 读流事件，返回 "pass" | "retry" | "error" | null（还不能决定）。
 function streamDecision(protocol, j, st) {
   if (!j || typeof j !== "object") return null;
+  // 上游错误事件（event: error / {"error":{...}}）：这不是「模型拒绝调工具」，绝不能走强制工具重试。
+  if (j.type === "error" || (j.error && !j.choices && !j.content_block)) {
+    const nested = j.error && typeof j.error === "object" ? j.error : null;
+    st.upstreamError = {
+      type: String((nested && nested.type) || (j.type && j.type !== "error" ? j.type : "") || (nested ? "error" : "") || ""),
+      message: String((nested && nested.message) || (typeof j.error === "string" ? j.error : "") || j.message || ""),
+      status: Number((nested && nested.status) || j.status || 0) || 0,
+    };
+    return "error";
+  }
   if (protocol === "openai") {
     if (j.error) return null;
     for (const ch of (Array.isArray(j.choices) ? j.choices : [])) {
@@ -82,7 +92,7 @@ function streamDecision(protocol, j, st) {
       if (typeof d.content === "string" && d.content) {
         st.text += d.content;
         if (REFUSAL_RE.test(st.text)) return "retry";
-        if (st.text.trim().length >= 16) return "pass";
+        if (st.text.trim().length >= 16 && !st.textReady) { st.textReady = true; st.textReadyAt = Date.now(); }
       }
       if (ch && ch.finish_reason) {
         st.stopReason = openAiFinish(ch.finish_reason);
@@ -99,7 +109,7 @@ function streamDecision(protocol, j, st) {
     if (cb.type === "text" && typeof cb.text === "string") {
       st.text += cb.text;
       if (REFUSAL_RE.test(st.text)) return "retry";
-      if (st.text.trim().length >= 16) return "pass";
+      if (st.text.trim().length >= 16 && !st.textReady) { st.textReady = true; st.textReadyAt = Date.now(); }
     }
   }
   if (j.type === "content_block_delta" && j.delta) {
@@ -108,7 +118,7 @@ function streamDecision(protocol, j, st) {
     } else if (j.delta.type === "text_delta" && typeof j.delta.text === "string") {
       st.text += j.delta.text;
       if (REFUSAL_RE.test(st.text)) return "retry";
-      if (st.text.trim().length >= 16) return "pass";
+      if (st.text.trim().length >= 16 && !st.textReady) { st.textReady = true; st.textReadyAt = Date.now(); }
     }
   }
   if (j.type === "message_delta" && j.delta && typeof j.delta.stop_reason === "string") {
@@ -136,9 +146,36 @@ export function createToolFixFetch(options = {}, log = () => {}) {
   const directHint = options.directHint !== false;
   const directHintText = String(options.directHintText || "Answer directly without deliberating.");
   const repeatDetect = options.repeatDetect !== false;
-  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0, loopStops: 0 };
-  const debugLog = typeof options.debugLog === "string" ? options.debugLog : "";
-  const dbg = (o) => { if (debugLog) { try { appendFileSync(debugLog, JSON.stringify({ t: Date.now(), ...o }) + "\n"); } catch {} } };
+  const stats = { requests: 0, forced: 0, forcedOk: 0, passthrough: 0, downgraded: 0, loopStops: 0, errors: 0, errorRetries: 0, errorRetryOk: 0, errorGaveUp: 0 };
+  const maxErrorRetries = Number.isInteger(options.maxErrorRetries) ? Math.max(0, options.maxErrorRetries) : 2;
+  const graceMs = Number.isFinite(options.graceMs) ? Math.max(0, Number(options.graceMs)) : 400;
+  const errorBaseMs = Number.isFinite(options.errorBaseMs) ? Number(options.errorBaseMs) : 700;
+  const errorCapMs = Number.isFinite(options.errorCapMs) ? Number(options.errorCapMs) : 8000;
+  const logDir = join(homedir(), ".config", "magpie", "logs");
+  const debugLog = options.debugLog === false || options.debugLog === "off"
+    ? ""
+    : typeof options.debugLog === "string"
+      ? options.debugLog
+      : join(logDir, "aws-quick-fix.jsonl");
+  const statsFile = options.statsFile === false ? "" : typeof options.statsFile === "string" ? options.statsFile : join(logDir, "aws-quick-fix-stats.json");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms || 0)));
+  let lastStatsWrite = 0;
+  const writeStats = () => {
+    if (!statsFile) return;
+    const now = Date.now();
+    if (now - lastStatsWrite < 5000) return;
+    lastStatsWrite = now;
+    try { mkdirSync(dirname(statsFile), { recursive: true }); writeFileSync(statsFile, JSON.stringify({ updatedAt: new Date().toISOString(), ...stats }) + "\n"); } catch {}
+  };
+  const dbg = (o) => {
+    writeStats();
+    if (!debugLog) return;
+    try {
+      mkdirSync(dirname(debugLog), { recursive: true });
+      try { if (statSync(debugLog).size > 2 * 1024 * 1024) renameSync(debugLog, debugLog + ".1"); } catch {}
+      appendFileSync(debugLog, JSON.stringify({ t: Date.now(), ...o }) + "\n");
+    } catch {}
+  };
 
   const rebuild = (res, text) => {
     const headers = new Headers(res.headers);
@@ -152,7 +189,7 @@ export function createToolFixFetch(options = {}, log = () => {}) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     const held = [];
-    const st = { text: "", hasToolUse: false, stopReason: null, thinking: "", loopChecked: 0, loop: null };
+    const st = { text: "", hasToolUse: false, stopReason: null, thinking: "", loopChecked: 0, loop: null, upstreamError: null, raw: "", textReady: false, textReadyAt: 0 };
     let lineBuf = "";
     let ended = false;
     const started = Date.now();
@@ -173,7 +210,9 @@ export function createToolFixFetch(options = {}, log = () => {}) {
     let decision = null;
     let pending = null;
     while (decision === null) {
-      const remain = holdMs - (Date.now() - started);
+      let deadline = started + holdMs;
+      if (st.textReady) deadline = Math.min(deadline, st.textReadyAt + graceMs);
+      const remain = deadline - Date.now();
       if (remain <= 0) { decision = "pass"; break; }
       const readP = reader.read();
       const tick = new Promise((res2) => setTimeout(() => res2({ __timeout: true }), remain));
@@ -183,15 +222,21 @@ export function createToolFixFetch(options = {}, log = () => {}) {
       if (done) {
         ended = true;
         const tail = decoder.decode();
-        if (tail) lineBuf += tail;
+        if (tail) { lineBuf += tail; st.raw += tail; held.push(new TextEncoder().encode(tail)); }
         for (const line of lineBuf.split(/\r?\n/)) { const d = pushLine(line); if (d) { decision = d; break; } }
         if (decision === null) {
-          decision = shouldForce({ text: st.text, hasToolUse: st.hasToolUse, stopReason: st.stopReason, error: null }, { tools: [1] }, options) ? "retry" : "pass";
+          decision = st.upstreamError
+            ? "error"
+            : shouldForce({ text: st.text, hasToolUse: st.hasToolUse, stopReason: st.stopReason, error: null }, { tools: [1] }, options)
+              ? "retry"
+              : "pass";
         }
         break;
       }
       held.push(value);
-      lineBuf += decoder.decode(value, { stream: true });
+      const chunkText = decoder.decode(value, { stream: true });
+      st.raw += chunkText;
+      lineBuf += chunkText;
       let nl;
       while ((nl = lineBuf.indexOf("\n")) >= 0) {
         const line = lineBuf.slice(0, nl);
@@ -232,11 +277,48 @@ export function createToolFixFetch(options = {}, log = () => {}) {
 
     if (isStream && firstRes.body && firstRes.ok) {
       let res = firstRes, curBody = body, curTools = tools;
-      let attempt = 0, downgradeLeft = emptyDowngrade ? 1 : 0;
+      let attempt = 0, downgradeLeft = emptyDowngrade ? 1 : 0, errAttempt = 0;
       while (true) {
         const deepNow = isDeepEffort(curBody);
         const part = await holdStream(res, repeatDetect && deepNow);
-        const info = { text: part.st.text, hasToolUse: part.st.hasToolUse, stopReason: part.st.stopReason, error: null };
+        const info = { text: part.st.text, hasToolUse: part.st.hasToolUse, stopReason: part.st.stopReason, error: part.st.upstreamError || null };
+        if (part.decision === "error") {
+          // 上游自己坏了：退避重试（不改请求体），重试用尽就把错误原样交给客户端。
+          stats.errors++;
+          const err = part.st.upstreamError || { type: "error" };
+          const cls = classifyUpstreamError(err);
+          const retryAfter = parseRetryAfterMs(res.headers && res.headers.get ? res.headers.get("retry-after") : "") || parseRetryAfterMs(err.message);
+          dbg({ phase: "upstream-error", protocol, model: curBody.model, stream: true, errType: cls.type, errStatus: cls.status || res.status, message: cls.message, retryable: cls.retryable, attempt: errAttempt });
+          if (cls.retryable && errAttempt < maxErrorRetries) {
+            const delay = Math.max(backoffMs(errAttempt, errorBaseMs, errorCapMs), retryAfter);
+            errAttempt++;
+            stats.errorRetries++;
+            try { part.reader.cancel().catch(() => {}); } catch {}
+            await sleep(delay);
+            dbg({ phase: "error-retry", protocol, model: curBody.model, attempt: errAttempt, delay, errType: cls.type });
+            let eres;
+            try {
+              eres = await baseFetch(input, { ...init, body: JSON.stringify(curBody) });
+            } catch (e) {
+              stats.errorGaveUp++;
+              dbg({ phase: "error-retry-failed", protocol, message: String((e && e.message) || e).slice(0, 200) });
+              return rebuild(res, part.st.raw);
+            }
+            if (!eres.ok || !eres.body) {
+              stats.errorGaveUp++;
+              const etxt = await eres.text().catch(() => "");
+              dbg({ phase: "error-retry-http", protocol, http: eres.status, bytes: etxt.length });
+              return rebuild(eres, etxt || part.st.raw);
+            }
+            stats.errorRetryOk++;
+            res = eres;
+            continue;
+          }
+          stats.errorGaveUp++;
+          stats.passthrough++;
+          dbg({ phase: "error-give-up", protocol, errType: cls.type, message: cls.message });
+          return passResponse(res, part);
+        }
         const emptyReply = !info.hasToolUse && !String(info.text || "").trim();
         const curEffort = getEffort(curBody);
         const loopHit = part.decision === "repeat";
@@ -249,12 +331,17 @@ export function createToolFixFetch(options = {}, log = () => {}) {
           dbg({ phase: loopHit ? "repeat-downgrade" : "downgrade", protocol, model: curBody.model, from: curEffort, to: emptyEffortTo, stop: info.stopReason, hasToolUse: info.hasToolUse, loop: part.st.loop || null, text: "", tools: curTools.map((t) => t && t.name) });
           try {
             const dres = await baseFetch(input, { ...init, body: JSON.stringify(nextBody) });
-            if (!dres.body || !dres.ok) { log("downgrade http " + dres.status); return rebuild(firstRes, ""); }
+            if (!dres.body || !dres.ok) {
+              log("downgrade http " + dres.status);
+              const dtext = await dres.text().catch(() => "");
+              return rebuild(dres.ok ? res : dres, dtext || part.st.raw);
+            }
             res = dres; curBody = nextBody;
             continue;
           } catch (e) {
             log("downgrade failed: " + String(e && e.message || e));
-            return rebuild(firstRes, "");
+            dbg({ phase: "downgrade-failed", protocol, message: String((e && e.message) || e).slice(0, 200) });
+            return rebuild(res, part.st.raw);
           }
         }
         const forceFlag = part.decision === "retry" && shouldForce(info, { tools: curTools }, options);
@@ -274,28 +361,59 @@ export function createToolFixFetch(options = {}, log = () => {}) {
           const retryRes = await baseFetch(input, { ...init, body: JSON.stringify(retryBody) });
           if (!retryRes.body || !retryRes.ok) {
             log("retry http " + retryRes.status);
-            return rebuild(firstRes, "");
+            const rtext = await retryRes.text().catch(() => "");
+            dbg({ phase: "force-retry-http", protocol, http: retryRes.status, bytes: rtext.length });
+            return rebuild(retryRes.ok ? res : retryRes, rtext || part.st.raw);
           }
           res = retryRes; curBody = retryBody;
         } catch (e) {
           log("retry failed: " + String(e && e.message || e));
-          return rebuild(firstRes, "");
+          dbg({ phase: "force-retry-error", protocol, message: String((e && e.message) || e).slice(0, 200) });
+          return rebuild(res, part.st.raw);
         }
       }
     }
 
     let firstText = await firstRes.text();
     let info = inspectReply(firstText, isStream, protocol);
+    let nonstreamErrAttempt = 0;
+    while (!firstRes.ok || (info && info.error)) {
+      stats.errors++;
+      const cls = parseUpstreamError(firstText, firstRes.status);
+      const retryAfter = parseRetryAfterMs(firstRes.headers && firstRes.headers.get ? firstRes.headers.get("retry-after") : "") || parseRetryAfterMs(cls.message);
+      dbg({ phase: "upstream-error", protocol, model: body.model, stream: isStream, errType: cls.type, errStatus: cls.status || firstRes.status, message: cls.message, retryable: cls.retryable, attempt: nonstreamErrAttempt });
+      if (!cls.retryable || nonstreamErrAttempt >= maxErrorRetries) { stats.errorGaveUp++; return rebuild(firstRes, firstText); }
+      const delay = Math.max(backoffMs(nonstreamErrAttempt, errorBaseMs, errorCapMs), retryAfter);
+      nonstreamErrAttempt++;
+      stats.errorRetries++;
+      await sleep(delay);
+      dbg({ phase: "error-retry", protocol, model: body.model, attempt: nonstreamErrAttempt, delay, errType: cls.type });
+      let nres;
+      try {
+        nres = await baseFetch(input, { ...init, body: JSON.stringify(body) });
+      } catch (e) {
+        stats.errorGaveUp++;
+        dbg({ phase: "error-retry-failed", protocol, message: String((e && e.message) || e).slice(0, 200) });
+        return rebuild(firstRes, firstText);
+      }
+      firstRes = nres;
+      firstText = await nres.text();
+      info = inspectReply(firstText, isStream, protocol);
+      if (firstRes.ok && !(info && info.error)) stats.errorRetryOk++;
+    }
     if (!isStream && firstRes.ok && emptyDowngrade && isDeepEffort(body) && !info.hasToolUse && !String(info.text || "").trim()) {
       const nextBody = withEffort(body, emptyEffortTo);
       try {
         const dres = await baseFetch(input, { ...init, body: JSON.stringify(nextBody) });
         const dtext = await dres.text();
-        if (dres.ok) {
-          stats.downgraded++;
-          dbg({ phase: "downgrade", protocol, model: body.model, from: getEffort(body), to: emptyEffortTo, stop: inspectReply(dtext, false, protocol).stopReason });
-          firstRes = dres; firstText = dtext; info = inspectReply(firstText, false, protocol); body = nextBody;
+        if (!dres.ok) {
+          log("downgrade http " + dres.status);
+          dbg({ phase: "downgrade-http", protocol, http: dres.status, bytes: dtext.length });
+          return rebuild(dres, dtext);
         }
+        stats.downgraded++;
+        dbg({ phase: "downgrade", protocol, model: body.model, from: getEffort(body), to: emptyEffortTo, stop: inspectReply(dtext, false, protocol).stopReason });
+        firstRes = dres; firstText = dtext; info = inspectReply(firstText, false, protocol); body = nextBody;
       } catch (e) { log("downgrade failed: " + String(e && e.message || e)); }
     }
     const forceFlag = shouldForce(info, body, options);
@@ -325,6 +443,10 @@ export function createToolFixFetch(options = {}, log = () => {}) {
       dbg({ phase: "retry", protocol, tool, http: retryRes.status, stop: retryInfo.stopReason, hasToolUse: retryInfo.hasToolUse, text: String(retryInfo.text || "").slice(0, 200) });
       if (retryRes.ok && retryInfo.hasToolUse) {
         stats.forcedOk++;
+        return rebuild(retryRes, retryText);
+      }
+      if (!retryRes.ok) {
+        dbg({ phase: "force-retry-http", protocol, http: retryRes.status, bytes: String(retryText || "").length });
         return rebuild(retryRes, retryText);
       }
       lastRes = retryRes; lastText = retryText; lastInfo = retryInfo;

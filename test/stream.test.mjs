@@ -38,7 +38,7 @@ test("empty turn at max effort downgrades to high with hint, no forced tool", as
     bodies.push(JSON.parse(init.body));
     return streamRes(bodies.length === 1 ? emptyAtMax : goodText);
   };
-  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000 });
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
   const body = { model: "claude-opus-5-5", stream: true, max_tokens: 128000, output_config: { effort: "max" }, system: "sys", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
   const res = await wrapped("https://example.invalid/v1/messages", { body: JSON.stringify(body) });
   assert.equal(res.status, 200);
@@ -55,10 +55,10 @@ test("high effort is untouched and directHint can be disabled", async () => {
   const bodies = [];
   const fetchImpl = async (_i, init) => { bodies.push(JSON.parse(init.body)); return streamRes(goodText); };
   const body = { stream: true, output_config: { effort: "max" }, system: "orig", tools: [{ name: "bash" }], messages: [] };
-  const w1 = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, directHint: false });
+  const w1 = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, directHint: false, debugLog: false, statsFile: false });
   await (await w1("x", { body: JSON.stringify(body) })).text();
   assert.equal(bodies[0].system, "orig");
-  const w2 = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000 });
+  const w2 = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
   await (await w2("x", { body: JSON.stringify({ ...body, output_config: { effort: "high" } }) })).text();
   assert.equal(bodies[1].system, "orig");
 });
@@ -80,7 +80,7 @@ test("repeating thinking stream is aborted and retried at high", async () => {
     bodies.push(JSON.parse(init.body));
     return streamRes(bodies.length === 1 ? loopEvents : goodText);
   };
-  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000 });
+  const wrapped = createToolFixFetch({ fetchImpl, protocol: "anthropic", holdMs: 1000, debugLog: false, statsFile: false });
   const body = { stream: true, output_config: { effort: "xhigh" }, system: "orig", tools: [{ name: "bash" }], messages: [{ role: "user", content: "hi" }] };
   const res = await wrapped("x", { body: JSON.stringify(body) });
   const out = await res.text();
