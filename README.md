@@ -18,6 +18,10 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 
 另有「只填 API Key」方式，地址取插件选项 `baseURL`。
 
+## 图片输入
+
+两个默认模型都支持图片输入（`attachment: true`、`capabilities.input.image: true`），Magpie 会直接把你发的图片交给模型，而不是转给 vision 模型。
+
 ## 它做什么
 
 1. 注册供应商 `aws-quick-fix`，模型默认 `aws-quick-fix/claude-opus-5-5`、`aws-quick-fix/claude-sonnet-5-5`（可用 `models` 选项替换）。
@@ -34,13 +38,15 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `preferTools`：优先强制的工具名列表，默认 `["tool_list","tool_find","tool_search","run_code","run-code","str_replace_editor","bash","shell","exec","read","write","edit","grep","glob","search"]`（前三项是发现类工具：`tool_list` 打开按需分组、`tool_find` 读 MCP 按需组 schema、`tool_search` 查找已安装但未声明的工具；请求里不存在时自动跳过）
 - `directHint`（默认 true）：当请求的推理档位是 `xhigh`/`max` 时，在 system 末尾追加 `directHintText`（默认 `Answer directly without deliberating.`），减少思考（Anthropic 官方提示，效果有限）
 - `emptyDowngrade`（默认 true）：流结束但没有任何可见文本/tool_use（空轮）且档位是 `xhigh`/`max` 时，自动把档位降到 `emptyEffortTo`（默认 `high`）重发一次，不强制工具
-- `repeatDetect`（默认 true）：在 `xhigh`/`max` 的流式思考里检测重复（整句重复 3 次，或 8 词长片段重复 8 次），命中后主动取消上游并降到 `emptyEffortTo` 重发一次（同一次请求内只降一档，最多 1 次）
+- `repeatDetect`（默认 true）：在 `xhigh`/`max` 的流式思考里检测退化重复（≥22 字整句/整行重复 3 次，或同一 6–120 字片段连续重复 6 次以上），命中后主动取消上游并降到 `emptyEffortTo` 重发一次（同一次请求内只降一档，最多 1 次）
+- `balanceToken` / `balanceUserId`：New-API（如 llmhub.uk）查账户余额需要网站「系统访问令牌」和用户 ID；不填时自动复用 Magpie 里同主机供应商的 `balanceURL`/`balanceToken`/`New-Api-User`，再不行退回用 API Key 查 key 级额度（`/api/usage/token`）
+- `balanceInherit`（默认 true）：是否允许自动复用 Magpie 同主机供应商的余额凭据；`balanceQuotaPerUnit`（默认 500000）
 - `maxRetries`（默认 1）、`forceOnEmpty`（默认 true）、`nudge`（默认 true）、`nudgeText`、`debugLog`（路径）
 
 ## 测试
 
 ```sh
-node --test test/*.test.mjs    # 6 pass
+node --test test/*.test.mjs    # 14 pass
 ```
 
 ## 流式

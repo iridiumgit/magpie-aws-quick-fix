@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, detectReasoningLoop } from "../src/fix.mjs";
+import { createAwsQuickFixHooks } from "../src/provider.mjs";
 
 test("pickTool prefers an action tool", () => {
   const tools = [{ name: "chief_board" }, { name: "run_code" }, { name: "read" }];
@@ -68,4 +69,46 @@ test("detectReasoningLoop flags repeated reasoning lines", () => {
   const hit = detectReasoningLoop(filler + line + " " + line + " " + line);
   assert.equal(hit && hit.kind, "sentence");
   assert.match(hit.phrase, /bicycle frame geometry/);
+});
+
+
+test("models declare image input", async () => {
+  const hooks = createAwsQuickFixHooks({}, { baseURL: "https://llmhub.uk", apiKey: "sk-test" });
+  const cfg = {};
+  await hooks.config(cfg);
+  const m = cfg.provider["aws-quick-fix"].models["claude-opus-5-5"];
+  assert.equal(m.attachment, true);
+  assert.deepEqual(m.modalities.input, ["text", "image"]);
+  const models = await hooks.provider.models({}, { auth: { baseURL: "https://llmhub.uk/v1" } });
+  assert.equal(models["claude-opus-5-5"].capabilities.attachment, true);
+  assert.equal(models["claude-opus-5-5"].capabilities.input.image, true);
+});
+
+test("usage hook reads account balance with token options", async () => {
+  const old = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    assert.match(String(url), /\/api\/user\/self$/);
+    assert.equal(init.headers.Authorization, "Bearer tok");
+    assert.equal(init.headers["New-Api-User"], "1917");
+    return new Response(JSON.stringify({ success: true, data: { quota: 43447879, username: "u" } }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const hooks = createAwsQuickFixHooks({}, { baseURL: "https://llmhub.uk", balanceToken: "tok", balanceUserId: "1917", balanceInherit: false });
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", baseURL: "https://llmhub.uk/v1" }));
+    assert.equal(u.balance, "$86.90");
+  } finally { globalThis.fetch = old; }
+});
+
+test("usage hook falls back to key quota endpoint", async () => {
+  const old = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    assert.match(String(url), /\/api\/usage\/token$/);
+    assert.equal(init.headers.Authorization, "Bearer sk-test");
+    return new Response(JSON.stringify({ success: true, data: { total_available: 24999603, total_granted: 124109865, name: "预感" } }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const hooks = createAwsQuickFixHooks({}, { baseURL: "https://llmhub.uk", balanceInherit: false });
+    const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", baseURL: "https://llmhub.uk/v1" }));
+    assert.equal(u.balance, "$50.00");
+  } finally { globalThis.fetch = old; }
 });

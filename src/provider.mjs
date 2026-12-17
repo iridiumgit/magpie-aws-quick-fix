@@ -13,12 +13,12 @@ function configModel(m) {
   return {
     id: m.id,
     name: m.name,
-    attachment: false,
+    attachment: true,
     reasoning: Boolean(m.reasoning),
     temperature: true,
     tool_call: true,
     limit: { context: m.context, output: m.output },
-    modalities: { input: ["text"], output: ["text"] },
+    modalities: { input: ["text", "image"], output: ["text"] },
   };
 }
 
@@ -31,9 +31,9 @@ function runtimeModel(m, api, npm) {
     capabilities: {
       temperature: true,
       reasoning: Boolean(m.reasoning),
-      attachment: false,
+      attachment: true,
       toolcall: true,
-      input: { text: true, audio: false, image: false, video: false, pdf: false },
+      input: { text: true, audio: false, image: true, video: false, pdf: false },
       output: { text: true, audio: false, image: false, video: false, pdf: false },
     },
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
@@ -352,6 +352,50 @@ export function createAwsQuickFixHooks(input = {}, options = {}, log = () => {})
     return saved ? normalizeBase(String(saved)) : optionBase;
   };
 
+  // New-API/llmhub 的 sk- key 查不到账户级余额：需要系统访问令牌 + New-Api-User。
+  // 优先用插件选项；否则复用 Magpie 里同主机供应商已配置的余额凭据（可用 balanceInherit:false 关闭）。
+  const balanceAccount = (origin) => {
+    const own = typeof options.balanceToken === "string" ? options.balanceToken.trim() : "";
+    if (own) {
+      return {
+        token: own,
+        userId: String(options.balanceUserId || "").trim(),
+        url: typeof options.balanceURL === "string" && options.balanceURL ? options.balanceURL : origin + "/api/user/self",
+      };
+    }
+    if (options.balanceInherit === false) return null;
+    try {
+      const raw = JSON.parse(readFileSync(join(homedir(), ".config", "magpie", "providers.json"), "utf8"));
+      const list = Array.isArray(raw) ? raw : Array.isArray(raw && raw.providers) ? raw.providers : [];
+      for (const p of list) {
+        if (!p || typeof p.balanceURL !== "string" || typeof p.balanceToken !== "string" || !p.balanceToken) continue;
+        let pOrigin = "";
+        try { pOrigin = new URL(p.balanceURL).origin; } catch { continue; }
+        if (pOrigin !== origin) continue;
+        const headers = p.headers && typeof p.headers === "object" ? p.headers : {};
+        const uid = headers["New-Api-User"] || headers["new-api-user"] || "";
+        return { token: p.balanceToken, userId: String(uid), url: p.balanceURL };
+      }
+    } catch {}
+    return null;
+  };
+
+  const fetchJson = async (url, headers) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 15000) : null;
+    try {
+      const res = await (options.fetchImpl || globalThis.fetch)(url, {
+        headers: { Accept: "application/json", ...headers },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((body && body.message) || "HTTP " + res.status);
+      return body;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   return {
     config: async (config) => {
       config.provider ??= {};
@@ -403,6 +447,47 @@ export function createAwsQuickFixHooks(input = {}, options = {}, log = () => {})
         },
         { type: "api", label: "只填 API Key（API 地址取插件选项）", placeholder: "sk-..." },
       ],
+      async usage(getAuth) {
+        const auth = await getAuth();
+        const key = (auth && (auth.type === "api" ? auth.key : auth.access)) || apiKey;
+        const base = authBaseOf(auth);
+        let origin = "";
+        try { origin = new URL(base).origin; } catch {}
+        if (!origin) return { error: "无法确定 API 地址" };
+        const unitRaw = Number(options.balanceQuotaPerUnit);
+        const unit = Number.isFinite(unitRaw) && unitRaw > 0 ? unitRaw : 500000;
+        const usd = (quota) => "$" + (Number(quota) / unit).toFixed(2);
+        const acct = balanceAccount(origin);
+        if (acct && acct.token) {
+          try {
+            const headers = { Authorization: "Bearer " + acct.token };
+            if (acct.userId) headers["New-Api-User"] = acct.userId;
+            const j = await fetchJson(acct.url || origin + "/api/user/self", headers);
+            const quota = j && j.data ? Number(j.data.quota) : NaN;
+            if (j && j.success !== false && Number.isFinite(quota)) {
+              return { balance: usd(quota), ...(j.data.username ? { user: String(j.data.username) } : {}) };
+            }
+            throw new Error((j && j.message) || "余额接口返回异常");
+          } catch (e) {
+            return { error: "账户余额读取失败：" + String((e && e.message) || e) };
+          }
+        }
+        if (!key) return { error: "尚未登录 API Key" };
+        try {
+          const j = await fetchJson(origin + "/api/usage/token", { Authorization: "Bearer " + key });
+          const d = j && j.data;
+          const avail = d ? Number(d.total_available) : NaN;
+          if (j && j.success !== false && d && Number.isFinite(avail)) {
+            if (avail === 0 && Number(d.total_granted) === 0) {
+              return { error: "key 级余额为 0（可能是无限额度 key）；请在插件选项设置 balanceToken 与 balanceUserId" };
+            }
+            return { balance: usd(avail), ...(d.name ? { user: String(d.name) } : {}) };
+          }
+          throw new Error((j && j.message) || "余额接口返回异常");
+        } catch (e) {
+          return { error: "key 级余额读取失败：" + String((e && e.message) || e) };
+        }
+      },
       async loader(getAuth) {
         const auth = await getAuth();
         const key = (auth && (auth.type === "api" ? auth.key : auth.access)) || apiKey;
