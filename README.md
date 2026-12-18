@@ -35,10 +35,11 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 - `baseURL`：默认 `https://llmhub.uk`；登录里填的地址优先
 - `apiKey`：key（登录后以 Magpie 保存的为准，作为兜底）
 - `protocol`：`anthropic`（默认）/ `openai`
-- `models`：字符串数组或 `{id,name,context,output,reasoning}` 数组；默认 Claude Opus 5.5（output 128000）与 Claude Sonnet 5.5（output 32768）
+- `models`：字符串数组或 `{id,name,context,output,reasoning}` 数组；默认 Claude Opus 5.5（output 128000）与 Claude Sonnet 5.5（output 65536）
 - `mode`：`auto`（默认）/ `off`
 - `preferTools`：优先强制的工具名列表，默认 `["fl_bash","tool_list","tool_find","tool_search","run_code","run-code","str_replace_editor","bash","shell","exec","read","write","edit","grep","glob","search"]`（`fl_bash` 是 Windows x64 上 `dsh-flash-presets` 内置的 Bash 工具，工具名带下划线，优先于其他入口；接下来三项是发现类工具：`tool_list` 打开按需分组、`tool_find` 读 MCP 按需组 schema、`tool_search` 查找已安装但未声明的工具；请求里不存在时自动跳过）
 - `directHint`（默认 true）：当请求的推理档位是 `xhigh`/`max` 时，在 system 末尾追加 `directHintText`（默认 `Answer directly without deliberating.`），减少思考（Anthropic 官方提示，效果有限）
+- `defaultEffort`（默认 `high`）：请求里没有推理档位时补成 `high`；实测两家模型「不传档位」等于不思考，会静默答错，故默认补 high。设为 `false` 关闭
 - `opusEffortCap`（默认 `high`）：模型名含 `opus` 的请求若档位是 `xhigh`/`max`，发出前直接改写为 `high`，不重试、不降档；设为 `false` 可关闭。其他模型（包括 Sonnet）不受影响
 - `toolReminder`（默认 true）：带工具的请求在最后一条 user 消息末尾追加一段提醒（工具在用户本机执行、需要本地文件/命令时直接调用，不要声称没有本地工具或没有连接设备）；可用 `toolReminderText` 自定义，设为 `false` 关闭
 - `maxImages`（默认 10）：上游 AWS Quick 单次请求最多接受 10 张图片（实测 10 张通过、11 张返回 HTTP 400），超过时保留最新的 10 张、把更早的图片块替换成文本占位后再发；设为 `0`/`false` 关闭（此时超限会由上游报 400）
@@ -53,7 +54,7 @@ magpie plugin login aws-quick-fix        # 选“API 地址 + API Key”那项�
 ## 测试
 
 ```sh
-node --test test/*.test.mjs    # 34 pass
+node --test test/*.test.mjs    # 36 pass
 ```
 
 ## 流式

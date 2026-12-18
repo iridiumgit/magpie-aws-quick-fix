@@ -25,7 +25,7 @@ export const DEFAULT_PREFER = ["fl_bash", "tool_list", "tool_find", "tool_search
 
 export const DEFAULT_MODELS = [
   { id: "claude-opus-5-5", name: "Claude Opus 5.5", context: 1000000, output: 128000, reasoning: true },
-  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1000000, output: 32768, reasoning: true },
+  { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context: 1000000, output: 65536, reasoning: true },
 ];
 
 /** 从工具表里挑一个「最像行动入口」的工具名。 */
@@ -199,6 +199,14 @@ export function withEffort(body, effort) {
   if (typeof next.reasoning_effort === "string") { next.reasoning_effort = effort; touched = true; }
   if (!touched) next.output_config = { ...(next.output_config && typeof next.output_config === "object" ? next.output_config : {}), effort };
   return next;
+}
+
+/** 请求没带档位时补一个默认档（实测「不思考」档会静默答错，默认给 high）。 */
+export function withDefaultEffort(body, effort = "high") {
+  const to = String(effort || "").trim();
+  if (!to) return { body, changed: false };
+  if (getEffort(body)) return { body, changed: false };
+  return { body: withEffort(body, to), changed: true, to };
 }
 
 /** Opus 的 xhigh/max 一律在发出前换成 high；其他模型和其他档位原样。 */

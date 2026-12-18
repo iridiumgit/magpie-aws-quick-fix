@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, trimImages, isRefusal } from "../src/fix.mjs";
+import { pickTool, parseSse, parseOpenAiSse, shouldForce, buildRetryBody, normalizeModels, trimImages, isRefusal, withDefaultEffort, getEffort } from "../src/fix.mjs";
 import { createAwsQuickFixHooks } from "../src/provider.mjs";
 
 test("pickTool prefers an action tool", () => {
@@ -55,6 +55,24 @@ test("buildRetryBody forces tool in both protocols and nudges", () => {
   assert.equal(body.tool_choice, undefined, "原始请求体不被改写");
   const o = buildRetryBody(body, "run_code", { protocol: "openai" });
   assert.deepEqual(o.tool_choice, { type: "function", function: { name: "run_code" } });
+});
+
+test("default effort fills missing tier with high", () => {
+  const bare = { model: "claude-sonnet-5-5", messages: [], tools: [{}] };
+  const d = withDefaultEffort(bare, "high");
+  assert.equal(d.changed, true);
+  assert.equal(getEffort(d.body), "high");
+  assert.equal(getEffort(bare), null, "原始请求体不被改写");
+  const kept = withDefaultEffort({ output_config: { effort: "low" } }, "high");
+  assert.equal(kept.changed, false);
+  assert.equal(getEffort(kept.body), "low");
+  assert.equal(withDefaultEffort(bare, "").changed, false);
+});
+
+test("default model outputs are 128K for opus and 64K for sonnet", () => {
+  const byId = Object.fromEntries(normalizeModels(undefined).map((m) => [m.id, m.output]));
+  assert.equal(byId["claude-opus-5-5"], 128000);
+  assert.equal(byId["claude-sonnet-5-5"], 65536);
 });
 
 test("normalizeModels accepts strings and objects", () => {
